@@ -64,7 +64,8 @@
       "description": "实验性预设：启用 CUDA compute sidecar 加速粒子和流体管线。",
       "inherits": "windows-vs2022",
       "cacheVariables": {
-        "ENGINE_ENABLE_CUDA": "ON"
+        "ENGINE_ENABLE_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "86"
       }
     },
     {
@@ -78,7 +79,8 @@
       },
       "cacheVariables": {
         "ENGINE_ENABLE_VULKAN": "ON",
-        "ENGINE_ENABLE_CUDA": "ON"
+        "ENGINE_ENABLE_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "86"
       }
     },
     {
