@@ -84,6 +84,11 @@ namespace Engine
     static constexpr uint32_t MAX_MESH_SDF_VOXELS =
         MAX_MESH_SDF_BODIES * MAX_MESH_SDF_RESOLUTION * MAX_MESH_SDF_RESOLUTION * MAX_MESH_SDF_RESOLUTION;
 
+    // SPH 空间哈希网格每轴格子数。GL / Vulkan 的 SpatialHashGrid 与 CUDA
+    // SPHContext 必须使用同一值，格子索引（含 27-cell stencil 的哈希环绕）才一致。
+    // 纯 CPU 参数，不依赖任何后端对象，供三条后端路径共同引用。
+    static constexpr uint32_t SPH_GRID_SIZE = 64;
+
     // 从 registry 收集刚体数据（纯 CPU 侧，供 GL 和 CUDA 路径共用）
     std::vector<GPURigidBodyData>
     CollectRigidBodies(entt::registry*       registry,

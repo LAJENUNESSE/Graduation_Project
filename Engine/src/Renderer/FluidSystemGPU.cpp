@@ -376,7 +376,10 @@ namespace Engine
 
                 if (m_CudaImpl->SlotParticle >= 0)
                 {
-                    m_CudaImpl->SPHCtx = CudaInterop::CreateSPHContext(m_ParticleCount, 64, MAX_RIGID_BODIES);
+                    // 网格每轴格子数与 GL SpatialHashGrid 共用 SPH_GRID_SIZE，
+                    // CUDA 侧不读取 GL 网格对象，避免隐式依赖 InitSPH() 的调用顺序。
+                    m_CudaImpl->SPHCtx =
+                        CudaInterop::CreateSPHContext(m_ParticleCount, SPH_GRID_SIZE, MAX_RIGID_BODIES);
                     if (m_CudaImpl->SPHCtx)
                     {
                         m_CudaImpl->UseCudaPath = true;
@@ -450,7 +453,7 @@ namespace Engine
         // （轴向邻居偏移 ≤ h = cellSize），距离过滤保证结果与 2h 版本一致，
         // 但扫描体积从 (6h)³ 收紧到 (3h)³，消除约 8 倍冗余遍历。
         float    cellSize = smoothingRadius;
-        uint32_t gridSize = 64;
+        uint32_t gridSize = SPH_GRID_SIZE;
         m_Grid.Init(m_ParticleCount, gridSize, cellSize);
 
         // Akinci 表面法线 SSBO: vec4 per particle, binding 8
@@ -967,9 +970,10 @@ namespace Engine
 
         m_CudaImpl->Timing.RecordStart(strm);
 
-        // 与 InitSPH 一致：cellSize = h（CUDA 路径网格参数必须与 GL/Vulkan 相同）
+        // 与 InitSPH 一致：cellSize = h；gridSize 取自共享常量，CUDA 路径
+        // 不再读取 GL 侧 SpatialHashGrid 的标量。
         const float cellSize = emitter.SmoothingRadius;
-        const int   gridSize = static_cast<int>(m_Grid.GetGridSize());
+        const int   gridSize = static_cast<int>(SPH_GRID_SIZE);
 
         CudaInterop::SPHParams sphP{};
         sphP.smoothingRadius = emitter.SmoothingRadius;
