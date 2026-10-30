@@ -116,9 +116,10 @@ namespace Engine
         // Empty VAO for instanced draw
         Ref<VertexArray> m_EmptyVAO;
 
-        bool  m_Initialized    = false;
-        bool  m_SPHInitialized = false;
-        float m_TotalTime      = 0.0f;
+        bool  m_Initialized                  = false;
+        bool  m_SPHInitialized               = false;
+        bool  m_CudaMeshSDFUnsupportedWarned = false;
+        float m_TotalTime                    = 0.0f;
 
         // Lifetime mode state
         float    m_EmitAccumulator = 0.0f;

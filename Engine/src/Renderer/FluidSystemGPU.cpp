@@ -76,6 +76,18 @@ namespace Engine
     }; // Empty stub when CUDA disabled
 #endif
 
+    // 场景里是否存在会被 Mesh SDF 耦合采样的网格碰撞体（entt view 无 empty()）
+    static bool HasMeshCollider(entt::registry& registry)
+    {
+        auto view = registry.view<TransformComponent, MeshColliderComponent>();
+        for (auto entity : view)
+        {
+            (void)entity;
+            return true;
+        }
+        return false;
+    }
+
     // MeshCollider Transform 哈希：用于检测碰撞体是否移动
     static size_t ComputeMeshColliderHash(entt::registry* registry)
     {
@@ -370,6 +382,7 @@ namespace Engine
                         m_CudaImpl->UseCudaPath = true;
                         m_CudaImpl->Timing.Init();
                         m_ActiveBackend = FluidComputeBackend::CUDA;
+                        m_BackendFailureReason.clear();
                         ENGINE_CORE_INFO("[Fluid][CUDA] FluidSystemGPU CUDA 路径启用 ({0} slots)",
                                          m_CudaImpl->GLInterop->GetSlotCount());
                     }
@@ -581,8 +594,11 @@ namespace Engine
             if (m_RequestedBackend == FluidComputeBackend::CUDA)
             {
                 m_BackendReady = false;
-                m_BackendFailureReason =
-                    CudaInterop::IsCudaPoisoned() ? CudaInterop::GetCudaPoisonReason() : "CUDA dispatch failed";
+                if (m_BackendFailureReason.empty())
+                {
+                    m_BackendFailureReason =
+                        CudaInterop::IsCudaPoisoned() ? CudaInterop::GetCudaPoisonReason() : "CUDA dispatch failed";
+                }
                 ENGINE_CORE_ERROR("[Fluid][CUDA] Strict backend request failed during update: {}",
                                   m_BackendFailureReason);
                 return;
@@ -901,6 +917,9 @@ namespace Engine
     // fluid 没有 Particle 的 dead list / counter buffer——所有 m_ParticleCount 个粒子
     // 都是 alive 的，SPH 内核以 aliveCount=m_ParticleCount 直接 iterate particles[0..N-1]，
     // 而 SPHCtx 内部维护 sortedIndices（CUB prefix sum 后的紧凑顺序）。
+    //
+    // 支持范围：BoxCollider / SphereCollider 刚体耦合。Mesh SDF 体素耦合未实现——
+    // 遇到真正依赖 Mesh SDF 碰撞的场景会显式回退 GL（Automatic）或拒绝强制 CUDA。
     // =========================================================================
     bool FluidSystemGPU::UpdateCuda(float                        clampedDt,
                                     const glm::vec3&             emitterPos,
@@ -910,6 +929,24 @@ namespace Engine
     {
         if (!m_CudaImpl->GLInterop || !m_CudaImpl->SPHCtx)
             return false;
+
+        // CUDA 端 SPH 内核只接受 box/sphere 刚体，不接受 Mesh SDF 体素（见 CudaSPHPipeline
+        // 的 Force/PCISPHForce 内核签名）。若场景真正依赖 Mesh SDF 碰撞，继续走 CUDA 会让
+        // 流体穿过网格且不报错，因此这里显式拒绝：Automatic 回退 GL，严格 CUDA 请求报错。
+        // 必须在 MapAll() 之前判定，否则回退时 GL 侧会读到仍被 CUDA 映射的缓冲区。
+        if (emitter.RigidBodyCoupling && emitter.MeshSDFCoupling && registry && HasMeshCollider(*registry))
+        {
+            if (!m_CudaMeshSDFUnsupportedWarned)
+            {
+                m_CudaMeshSDFUnsupportedWarned = true;
+                ENGINE_WARN("[Fluid][CUDA] Mesh SDF coupling is not implemented on the CUDA path; {} for this scene.",
+                            m_RequestedBackend == FluidComputeBackend::CUDA ? "refusing the forced CUDA backend"
+                                                                            : "falling back to OpenGL compute");
+            }
+            if (m_RequestedBackend == FluidComputeBackend::CUDA)
+                m_BackendFailureReason = "CUDA fluid path does not implement Mesh SDF coupling";
+            return false;
+        }
 
         const auto mapStart = std::chrono::steady_clock::now();
         if (!m_CudaImpl->MapAll())
@@ -965,8 +1002,7 @@ namespace Engine
 
         // 卧槽：fluid CUDA 路径暂不实现 Mesh SDF 体素耦合——Mesh SDF 在 CUDA 端需
         // 体素 d_volume 复制进 SPHCtx，当前 CudaSPHPipeline 内核不接受 Mesh SDF。
-        // 留 TODO，需要时扩展 SPHContextImpl + ForceKernel。当前 meshSDFCoupling
-        // 在 CUDA 路径下静默失效。
+        // 由 UpdateCuda 入口的能力检查显式拦截，不再静默失效；此处保留内核限制说明。
 
         // Pass a: Grid Build
         CudaInterop::LaunchSPHGridBuild(m_CudaImpl->SPHCtx, devParticles, m_ParticleCount, gridSize, cellSize, strm);
