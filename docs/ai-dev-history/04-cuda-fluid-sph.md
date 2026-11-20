@@ -131,7 +131,7 @@ sidecar 的语义要求：CUDA 只是「同一条计算管线的一个可选实�
 第一版接入方案把 CUDA 开关塞进 `Engine/CMakeLists.txt`。
 
 **根因**
-`enable_language(CUDA)` 必须在**能看到全部目标**的目录里调用；且 CMake 已把 `FindCUDA` 标记为 deprecated，新写法是 first-class CUDA language + `FindCUDAToolkit`。开关只放子目录会导致上层配置阶段拿不到 CUDA 语言能力。
+`enable_language(CUDA)` 必须在**能看到全部目标**的目录里调用；且 CMake 已把 `FindCUDA` 标记为 deprecated，新写法是 first-class CUDA language + `FindCUDAToolkit`。开关只放子目录会让上层配置阶段拿不到 CUDA 语言能力。
 
 **决策**
 开关与 `enable_language(CUDA)` 一起放顶层 `CMakeLists.txt`；`Engine/CMakeLists.txt` 只负责把 `.cu` 列进源文件、挂 `CUDAToolkit` 头与 `CUDA::cudart`、设置 `CUDA_STANDARD` / `CUDA_RESOLVE_DEVICE_SYMBOLS`、以及给 `.cu` 打 `SKIP_PRECOMPILE_HEADERS`（nvcc 不兼容 `engpch.h`）。
@@ -141,56 +141,38 @@ sidecar 的语义要求：CUDA 只是「同一条计算管线的一个可选实�
 
 **引证**
 - `codex/019cd6e2/0022`（2026-03-10，「feature gate 很可能仍然要放在顶层，而不是只塞进 `Engine/CMakeLists.txt`」；并指出 `FindCUDA` 已 deprecated）
-- 代码事实：`CMakeLists.txt:21` `option(ENGINE_ENABLE_CUDA ... OFF)`，`CMakeLists.txt:24-34` 的 `enable_language(CUDA)` 块
+- 代码事实：`CMakeLists.txt:21` `option(ENGINE_ENABLE_CUDA ... OFF)`，`:24-34` 的 `enable_language(CUDA)` 块
 
 ---
 
-### 2.2 环境先验证再写规范：CUDA 13.1 / MSVC 14.44 / CMake 3.31.6
+### 2.2 环境先验证再写规范；nvcc ↔ MSVC 混编的两条约束
 
 **现象**
-2026-03-10 一天之内反复出现「CUDA 装哪了」「这玩意选哪个」「为什么配置失败」。
+2026-03-10 一天之内反复出现「CUDA 装哪了」「这玩意选哪个」「为什么配置失败」；2026-03-16 配置 VS 2022 + CUDA 时又连续报错。
 
 **根因**
-本机 `nvcc` 在 PATH 里，但 `cmake` / `ninja` / `cl` 都不在——和整个项目「cmake 必须写 VS Build Tools 绝对路径」的历史坑同一个根。
+① 本机 `nvcc` 在 PATH 里，但 `cmake` / `ninja` / `cl` 都不在——和「cmake 必须写 VS Build Tools 绝对路径」的历史坑同一个根。② 顶层 warning 规则把 `/W4 /WX` 无条件透传给 nvcc 的 host 编译阶段；而 CUDA 13.1 的头在 MSVC 14.44 下会触发 `C4505`（未引用的本地函数），这不是项目代码的错，是工具链组合的固有噪声。
 
 **决策**
-先让 agent 实机验证一遍环境，再把**已验证的结论**写进 `AGENTS.md`：CUDA Toolkit 13.1 与 `nvcc` 可用，VS Build Tools 2022 17.14 / MSVC 14.44.35207 / 自带 CMake 3.31.6 / Ninja 1.12.1；同时补两条目录纪律——CUDA 代码只放 `Engine/Platform/CUDA/`，业务层不直接依赖 `cuda_runtime.h`。
+- **先实机验证，再写规范**：只把**已验证的结论**写进 `AGENTS.md`（CUDA Toolkit 13.1 与 `nvcc` 可用；VS Build Tools 2022 17.14 / MSVC 14.44.35207 / 自带 CMake 3.31.6 / Ninja 1.12.1），并加两条目录纪律：CUDA 代码只放 `Engine/Platform/CUDA/`，业务层不直接依赖 `cuda_runtime.h`。
+- **warning 按编译语言分流**：`cmake/ProjectWarnings.cmake` 区分 `C` / `CXX` / `CUDA`，不再把裸 `/W4 /WX` 丢给 nvcc；Linux CUDA 路径一并修掉。
+- **局部透传宿主编译选项**：CUDA 集成层加 `--compiler-options=/utf-8,/Zc:preprocessor,/wd4505`，**只针对 CUDA sidecar 的宿主编译兼容性，不放宽普通 C++ 目标，也不动 `vendor/`**。
+- **`/WX` 降级为 staged rollout**：参数兼容已修、默认构建恢复可用、warning 债暴露但不再阻断构建。
 
 **原因**
-「验证过的事实」和「文档里抄来的说法」在排障时价值完全不同：同期一个 agent 报「当前环境没有 cmake，无法编译验证」，另一个 agent 在同一个仓库里成功构建了 `Editor`——差别只在于是否用了 VS Build Tools 的绝对路径。
+「验证过的事实」和「文档里抄来的说法」在排障时价值完全不同：同期一个 agent 报「当前环境没有 cmake，无法编译验证」，另一个 agent 在同一个仓库里成功构建了 `Editor`——差别只在于是否用了 VS Build Tools 的绝对路径。warning 的原则同理——**执行等级按「代码归属」分层**：第三方头的噪声不该阻断自家构建，但自家代码的 warning 也不该因此被放过，所以是 staged rollout 而非关掉。
 
 **引证**
 - `claude-code/73b020b9/0004`（2026-03-04，`C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1` 的路径问题）
 - `claude-code/34a8f482/0001`（2026-03-10，「创建一个 agent 去检查我们的 CUDA 编程环境是否已经准备就绪」）
-- `codex/019cd7a1/0011`（2026-03-10，`nvcc` 可用，但 `cmake` / `ninja` 不在 PATH）
-- `codex/019cd7a1/0033`（2026-03-10，写入 `AGENTS.md` 的验证结果清单）
-
----
-
-### 2.3 nvcc ↔ MSVC 混编：`/W4 /WX` 不能直接丢给 nvcc
-
-**现象**
-2026-03-16 用 VS 2022 + CUDA 配置时，配置期与编译期连续报错：先是参数不兼容，后是 `C4505` 被 `/WX` 当错误。
-
-**根因**
-顶层 warning 规则把 `/W4 /WX` 无条件透传给 nvcc 的 host 编译阶段；而 CUDA 13.1 的头文件在 MSVC 14.44 下会触发 `C4505`（未引用的本地函数）。这不是项目代码的错，是工具链组合的固有噪声。
-
-**决策**
-三步收敛：① `cmake/ProjectWarnings.cmake` 的 warning 规则**按编译语言分流**（`C` / `CXX` / `CUDA`），不再把裸 `/W4 /WX` 丢给 nvcc，Linux CUDA 的 warning 路径一并修掉；② 在 `Engine` 的 CUDA 集成层补 nvcc → host compiler 透传 `--compiler-options=/utf-8,/Zc:preprocessor,/wd4505`，**只针对 CUDA sidecar 的宿主编译兼容性，不放宽普通 C++ 目标，也不动 `vendor/`**；③ 默认 `/WX` 收回成 staged rollout——参数兼容已修、默认构建恢复可用、warning 债暴露但不再阻断构建。
-
-**原因**
-原则是**warning 的执行等级按「代码归属」分层**，而不是全局一刀切。第三方头与工具链固有噪声不该阻断自家构建，但自家代码的 warning 也不该因此被放过——所以是 staged rollout，不是关掉。
-
-**引证**
+- `codex/019cd7a1/0011`（2026-03-10，`nvcc` 可用，但 `cmake` / `ninja` 不在 PATH）／`codex/019cd7a1/0033`（写入 `AGENTS.md` 的验证结果清单）
 - `codex/019cf4b7/0114`（2026-03-16，顺手把 Linux CUDA 的 warning 路径一并修掉）
 - `codex/019cf4b7/0119`（2026-03-16，「`/WX` 仍然作用在 CUDA 的宿主编译阶段，而 CUDA 13.1 的头会触发 `C4505`」）
-- `codex/019cf4b7/0122`（2026-03-16，`utf-8` + `/Zc:preprocessor` + `C4505` 合并到同一条透传）
-- `codex/019cf4b7/0137` / `0140`（2026-03-16，把默认 `/WX` 收回 staged rollout 并验证）
-- 代码事实：`Engine/CMakeLists.txt` 中 `--compiler-options=/utf-8,/Zc:preprocessor,/wd4505`
+- `codex/019cf4b7/0122`（透传合并）／`codex/019cf4b7/0137`（收回 staged rollout）／`codex/019cf4b7/0140`（验证两个集成问题已过第一关）
 
 ---
 
-### 2.4 preset：`vs2022-cuda` 与 `vs2022-benchmark`
+### 2.3 preset：`vs2022-cuda` 与 `vs2022-benchmark`
 
 **现象**
 CUDA 是默认关闭的可选路径，但不同用途需要不同配置。
@@ -212,7 +194,7 @@ CUDA 是默认关闭的可选路径，但不同用途需要不同配置。
 
 ---
 
-### 2.5 CUDA 架构未指定：一个持续四个月、最后影响论文数字的坑
+### 2.4 CUDA 架构未指定：一个持续四个月、最后影响论文数字的坑
 
 **现象**
 `vs2022-cuda` / `vs2022-benchmark` 长时间没有显式设置 `CMAKE_CUDA_ARCHITECTURES`。本机是 RTX 3050 Ti（Ampere，CC 8.6），但实际按 **sm_75** 生成代码。
@@ -243,13 +225,10 @@ CMake 未指定架构时会取默认值（本机缓存为 75）。sm_75 的 cubi
 ### 3.1 起因：10M 粒子炸显存，然后整个进程变成噪音机器
 
 **现象**
-2026-03-11，作者把粒子数量加到**一千万**，程序行为彻底失控。当时的情况是：`cudaMalloc` 失败后 CUDA 上下文进入不可恢复的 sticky error 状态，但因为**代码里没有任何错误检查**，后续内核继续拿着空指针访问，触发 illegal memory access，而且报错位置完全无法定位。
+2026-03-11，作者把粒子数量加到**一千万**，程序行为彻底失控：`cudaMalloc` 失败后 CUDA 上下文进入不可恢复的 sticky error 状态，但因为**代码里没有任何错误检查**，后续内核继续拿着空指针访问，触发 illegal memory access，而且报错位置完全无法定位。
 
 **根因**
-两层缺失叠加：
-
-1. 所有 `cudaMalloc` 返回值都被忽略。失败后 `d_xxx` 是 `nullptr`，调用方毫不知情。
-2. 内核启动（`<<<>>>`）不查 `cudaGetLastError()`。启动参数错误、无效指针这类问题全部延迟到后续帧才以「illegal memory access」爆出来，丢失了真正的第一现场。
+两层缺失叠加：① 所有 `cudaMalloc` 返回值都被忽略，失败后 `d_xxx` 是 `nullptr` 而调用方毫不知情；② 内核启动（`<<<>>>`）不查 `cudaGetLastError()`，启动参数错误、无效指针这类问题全部延迟到后续帧才以「illegal memory access」爆出来，丢失了真正的第一现场。
 
 **决策**
 引入**全局中毒回退**机制（`6125b5c` / `ab6b77e`），三件工具一套状态：
@@ -292,48 +271,33 @@ CMake 未指定架构时会取默认值（本机缓存为 75）。sm_75 的 cubi
 
 ---
 
-### 3.3 中毒通知必须能进编辑器控制台（否则等于没报）
+### 3.3 中毒通知必须能进编辑器控制台；以及它把「计时 bug」放大成「整条路径报废」的反例
 
-**现象**
-中毒信息只写到 `stderr`。在编辑器里跑的时候，控制台面板看不到，用户只能看到「CUDA 突然不用了」而不知道原因。
+**现象（正反两个例子）**
+① 中毒信息只写到 `stderr`，在编辑器里控制台面板看不到，用户只看到「CUDA 突然不用了」而不知道原因。
+② 2026-03-13 代码审查发现一个 P1：`ParticleSystemGPU::Update()` 在 CUDA 路径启用的**第一帧**就调用 `CudaEventElapsedMs(m_PrevCudaStart, m_PrevCudaStop)`，但这对事件只被 `Create` 过、从未 `Record`。CUDA 对未记录事件做 elapsed 查询会返回 invalid，于是**第一帧就把上下文毒化了**，下一帧直接回退 GL。同一 bug 在 `FluidSystemGPU` 里也存在。
 
 **根因**
-`CudaErrorHandling.h` 因为 nvcc 限制不能用 spdlog，`fprintf(stderr, ...)` 是唯一安全的输出方式；但引擎的日志体系（`ENGINE_CORE_ERROR`）在 `.cpp` 侧。
+① `CudaErrorHandling.h` 因 nvcc 限制不能用 spdlog，`fprintf(stderr, ...)` 是唯一安全的输出方式；但引擎日志体系（`ENGINE_CORE_ERROR`）在 `.cpp` 侧。
+② 计时被改成「ping-pong / 双缓冲」式（读上一帧的事件、记本帧的事件），入口处却没判断「上一帧事件是否真的被记录过」。而在中毒机制下，一个本应只影响「这次计时数字不准」的 query 失败，被 `CUDA_CHECK` 升级成了**全局不可恢复**。
 
 **决策**
-2026-03-16 加一层**函数指针回调**（`dd438b9`）：`PoisonCuda()` 新增 `SetCudaPoisonNotify(fn)` 与原因存储；`CudaGLInteropContext` 注册回调把错误路由到 `ENGINE_CORE_ERROR`，编辑器控制台面板可见。上层回退警告（Particle / Fluid）附带具体 CUDA 错误原因。
+① 2026-03-16 加一层**函数指针回调**（`dd438b9`）：`PoisonCuda()` 新增 `SetCudaPoisonNotify(fn)` 与原因存储；`CudaGLInteropContext` 注册回调把错误路由到 `ENGINE_CORE_ERROR`，控制台面板可见；上层回退警告附带具体 CUDA 错误原因。
+② 计时两处都改成记录前先判空/跳过，并引入「是否有有效上一帧」的状态位。
 
 **原因**
-这是「中毒」设计能真正被运维的前提。之前的形态是机制正确但**观测不到**：用户只看到性能掉一半和「粒子 Compute 显示 [GL]」，不知道是驱动、显存还是代码问题。加回调后答案变成一句话：「CUDA Context poisoned... Reason: the provided PTX was compiled with an unsupported toolchain」。
+① 这是「中毒」设计能真正被运维的前提——之前的形态是机制正确但**观测不到**。加回调后答案变成一句话：「CUDA Context poisoned... Reason: the provided PTX was compiled with an unsupported toolchain」。
+② 这是**中毒机制自身代价的第一次显式暴露**：它把每一个 API 级错误都当成致命错误。这是有意的取舍（见 3.4 的争议记录），但代价是**任何小 bug 的破坏半径都被放大到整条 CUDA 路径**。修复方向不是削弱中毒，而是**在计时这类非核心路径上不要用会中毒的检查**——这条经验后来直接影响 benchmark 层设计（见 10.2）。
 
 **引证**
 - 提交 `dd438b9`（2026-03-16，`perf: CUDA 中毒通知从 stderr 桥接到引擎日志系统`）
+- `codex/019ce693/0061`（2026-03-13，「一个是 CUDA 计时首帧会把 CUDA 路径直接『毒化』」）
+- `codex/019ce693/0066`（2026-03-13，P1 finding 原文：`Skip querying previous CUDA events before they are recorded`）／`codex/019ce693/0068`（修复记录）
 - 代码事实：`CudaPoisonState.h` 的 `CudaPoisonNotifyFn` / `SetCudaPoisonNotify` / `PoisonReasonStorage`
 
 ---
 
-### 3.4 反例：中毒机制把「计时 bug」放大成了「整条 CUDA 路径报废」
-
-**现象**
-2026-03-13 代码审查发现一个 P1：`ParticleSystemGPU::Update()` 在 CUDA 路径启用的**第一帧**就调用 `CudaEventElapsedMs(m_PrevCudaStart, m_PrevCudaStop)`，但这对事件只被 `Create` 过、从未 `Record`。CUDA 对未记录的事件做 elapsed 查询会返回 invalid 错误，于是**第一帧就把上下文毒化了**，下一帧粒子系统直接回退 GL。同一 bug 在 `FluidSystemGPU` 里也存在。
-
-**根因**
-计时改成了「ping-pong / 双缓冲」式（读上一帧的事件、记本帧的事件），但入口处没有判断「上一帧事件是否真的被记录过」。而在中毒机制下，一个本应只影响「这次计时数字不准」的 query 失败，被 `CUDA_CHECK` 升级成了**全局不可恢复**。
-
-**决策**
-两处都改成记录前先判空/跳过；同时在事件管理上引入「是否有有效上一帧」的状态位。
-
-**原因**
-这是**中毒机制自身代价的第一次显式暴露**：它把每一个 API 级错误都当成致命错误。设计上这是有意的取舍（见 3.5），但代价是**任何小 bug 的破坏半径都被放大到整条 CUDA 路径**。修复方向不是削弱中毒，而是**在计时这类非核心路径上不要用会中毒的检查**——这条经验后来直接影响 benchmark 层的设计（见 10.2）。
-
-**引证**
-- `codex/019ce693/0061`（2026-03-13，「一个是 CUDA 计时首帧会把 CUDA 路径直接『毒化』」）
-- `codex/019ce693/0066`（2026-03-13，P1 finding 原文：`Skip querying previous CUDA events before they are recorded`）
-- `codex/019ce693/0068`（2026-03-13，修复记录）
-
----
-
-### 3.5 争议保留：中毒机制是「工程护栏」还是「遮羞布」
+### 3.4 争议保留：中毒机制是「工程护栏」还是「遮羞布」
 
 **现象**
 2026-03-31 的一次技术债自审里，作者对中毒机制提出了明确批评：**「CUDA 的『中毒机制』是掩盖错误的遮羞布。`CudaGLInteropContext::MapAll` 失败后永久回退到 GL Compute，几千行 CUDA 代码因驱动不兼容就全变摆设。」**
@@ -344,7 +308,7 @@ CMake 未指定架构时会取默认值（本机缓存为 75）。sm_75 的 cubi
 - **设计成立的部分**：CUDA sticky error 是真的不可恢复，进程退出前无法重建上下文；而「几千行代码变摆设」换来的其实是「引擎还能用」。对比第一代没有检查的版本（10M 粒子炸显存 → illegal memory access → 崩溃），中毒版本的表现是降级而非崩溃。
 
 **决策**
-**保留机制，但把「静默」去掉**：中毒必须可观测（3.3 的日志桥接）、必须带原因（`PoisonReasonStorage`）、benchmark 场景下必须**不静默回退**（见 10.1）。至于「永久不可恢复」，被接受为已知代价，写进遗留问题。
+**保留机制，但把「静默」去掉**：中毒必须可观测（3.3 的日志回调桥接）、必须带原因（`PoisonReasonStorage`）、benchmark 场景下必须**不静默回退**（见 10.1）。至于「永久不可恢复」，被接受为已知代价，写进遗留问题。
 
 **原因**
 这条争议没有被「解决」，而是被**限定适用边界**收场：交互式编辑器里，静默降级是对的（用户要能继续干活）；离线测量里，静默降级是灾难（会把 GL 的成绩标成 CUDA）。同一个机制在两个场景下需要不同的处置——这个区分后来成了 benchmark 设计的第一原则。
@@ -357,23 +321,19 @@ CMake 未指定架构时会取默认值（本机缓存为 75）。sm_75 的 cubi
 
 ---
 
-### 3.6 真实触发案例：驱动太旧，PTX 工具链不兼容
+### 3.5 真实触发案例：驱动太旧，PTX 工具链不兼容
 
 **现象**
 2026-03-22，关闭引擎时出现 `0xC0000005` 访问冲突，同时日志显示 CUDA 中毒。作者第一反应是「为什么 CUDA 会中毒呢？」
 
 **根因**
-不是代码 bug，而是版本错配：「the provided PTX was compiled with an unsupported toolchain」。本机 NVIDIA 驱动 581.95 不支持当时 CUDA Toolkit 编出的 PTX。也就是说 CUDA 代码本身没问题，是**运行环境**不满足。
+不是代码 bug，而是版本错配：「the provided PTX was compiled with an unsupported toolchain」。本机 NVIDIA 驱动 581.95 不支持当时 CUDA Toolkit 编出的 PTX——CUDA 代码本身没问题，是**运行环境**不满足。
 
 **决策**
-更新驱动（作者更新后确认「看起来没有问题」），并把这件事写成 README 里的固定告警条目：
-
-> 运行时日志若出现 `the provided PTX was compiled with an unsupported toolchain`，说明驱动版本过旧；此时引擎会自动回退到 OpenGL Compute 路径，更新驱动后可恢复 CUDA 路径。
-
-并附 CUDA Toolkit 与驱动版本对应关系的官方文档链接。
+更新驱动（作者确认「看起来没有问题」），并把这件事写成 README 里的固定告警条目：「运行时日志若出现 `the provided PTX was compiled with an unsupported toolchain`，说明驱动版本过旧；此时引擎会自动回退到 OpenGL Compute 路径，更新驱动后可恢复 CUDA 路径」，并附 CUDA Toolkit 与驱动版本对应关系的官方文档链接。
 
 **原因**
-这是中毒机制**唯一一次以「设计预期的方式」被正确使用**：环境不满足 → 报一条带原因的错 → 自动回退 → 引擎功能不掉。相比 3.1 的崩溃和 3.4 的误伤，这次是机制价值的正例。也正因为这个案例，「CUDA 不可用」后来被当成**正常状态**而非错误——README、AGENTS.md 里都写「默认关闭 + 可回退」。
+这是中毒机制**唯一一次以「设计预期的方式」被正确使用**：环境不满足 → 报一条带原因的错 → 自动回退 → 引擎功能不掉。相比 3.1 的崩溃和 3.3 的误伤，这次是机制价值的正例。也正因为这个案例，「CUDA 不可用」后来被当成**正常状态**而非错误——README、AGENTS.md 里都写「默认关闭 + 可回退」。
 
 **引证**
 - `claude-code/ffc7abf1/0000`（2026-03-22，关闭引擎时的 `0xC0000005` 与「为什么 CUDA 会中毒呢」）
@@ -387,22 +347,22 @@ CMake 未指定架构时会取默认值（本机缓存为 75）。sm_75 的 cubi
 
 ### 4.1 数据布局必须三方一致，且要能被 `static_assert` 钉住
 
-**现象**
+**现象（布局）**
 CUDA kernel 与 GLSL compute 共享同一批 `ShaderStorageBuffer`。只要结构体字段顺序或对齐差一个 `vec4`，结果就是「粒子看起来在动，但位置全错」。
 
 **根因**
-三方（C++ / GLSL `std430` / CUDA `alignas` 结构体）各自独立声明同一份内存布局；`std430` 的规则与 C++ 的默认对齐不完全相同，靠人工比对无法长期维持。
+三方（C++ / GLSL `std430` / CUDA 结构体）各自独立声明同一份内存布局，而 `std430` 规则与 C++ 默认对齐不完全相同，靠人工比对无法长期维持。
 
 **决策**
 `CudaParticleTypes.h` 里定义与 GLSL `std430` 逐字段对应的 CUDA 侧结构，并**用 `static_assert` 校验尺寸与偏移**；恢复 CUDA 代码时（`a1f9def`）第一件事就是验证「数据布局与当前 GLSL std430 一致」。
 
 **原因**
-这是 sidecar 架构里最容易「看起来能跑但结果错」的一层，而且是**静默错误**——不会崩，只会让两侧数字对不上。所以必须用编译期断言把它钉死，而不是靠 review。2026-03-16 的 CUDA 单元测试专门加了 `TestCudaParticleTypes`，测的就是「CPU 侧结构」。
+这是 sidecar 架构里最容易「看起来能跑但结果错」的一层，而且是**静默错误**——不会崩，只会让两侧数字对不上，所以必须用编译期断言钉死而非靠 review。
 
 **引证**
 - `codex/019ce57e/0006`（2026-03-13，审查目标包含「粒子/流体到底共享了多少数据布局」）
 - `codex/019d1a09/0695`（2026-03-23，文档里专门写了「共享缓冲三方布局一致性」）
-- 提交 `a1f9def`（2026-07-10，「`CudaParticleTypes.h` — GL-CUDA 数据布局（带 `static_assert` 校验）」「数据布局已验证与当前 GLSL std430 一致」）
+- 提交 `a1f9def`（2026-07-10，「`CudaParticleTypes.h` — GL-CUDA 数据布局（带 `static_assert` 校验）」）
 - 提交 `48aa321`（2026-07-18，`test(cuda): add CudaPoisonState and ParticleTypes unit tests`）
 
 ---
@@ -413,17 +373,13 @@ CUDA kernel 与 GLSL compute 共享同一批 `ShaderStorageBuffer`。只要结�
 2026-03-23，一个极难理解的现象：CUDA 路径下粒子的 **life 不递减**。位置上看起来还在动，但寿命字段读回来永远是初值。
 
 **根因**
-`glBufferStorage(flags=0)` 创建的是 immutable buffer，driver 会把它优化成「一次性上传」的语义。CUDA 通过 interop 写进去的数据**不跨帧保留**——写入看得见（当帧），下一帧读回来已经丢了。
+`glBufferStorage(flags=0)` 创建的是 immutable buffer，driver 会把它优化成「一次性上传」的语义。CUDA 通过 interop 写进去的数据**不跨帧保留**——当帧看得见，下一帧读回来已经丢了。
 
 **决策**
-提交 `2e472fd`：
-
-- 新增 `CreateGPUDynamic` 接口，改用 `GL_DYNAMIC_STORAGE_BIT` 创建 buffer；
-- `ParticleSystemGPU` / `FluidSystemGPU` 中所有 **CUDA 会写入**的 buffer 改用 `CreateGPUDynamic`；
-- 顺手**撤销 `UnmapAll` 里的 `cudaStreamSynchronize`**（不再需要强制同步）。
+提交 `2e472fd`：新增 `CreateGPUDynamic` 接口改用 `GL_DYNAMIC_STORAGE_BIT`；`ParticleSystemGPU` / `FluidSystemGPU` 中所有 **CUDA 会写入**的 buffer 改用 `CreateGPUDynamic`；顺手**撤销 `UnmapAll` 里的 `cudaStreamSynchronize`**（不再需要强制同步）。
 
 **原因**
-这是「GL 语义与 CUDA 语义的边界在哪里」的经典案例：CUDA interop 的写入可见性依赖 GL buffer 的 storage flags，而这条依赖**在 GL 文档里没有为 interop 场景写清楚**。撤销 `cudaStreamSynchronize` 是同一件事的另一面——之前那个同步是为了绕开这个 bug 打的补丁，根因修掉后它就是纯性能损失（每帧一次全流同步）。
+这是「GL 语义与 CUDA 语义的边界在哪里」的经典案例：interop 的写入可见性依赖 GL buffer 的 storage flags，而这条依赖**在 GL 文档里没有为 interop 场景写清楚**。撤销 `cudaStreamSynchronize` 是同一件事的另一面——之前那个同步是为了绕开这个 bug 打的补丁，根因修掉后它就是纯性能损失（每帧一次全流同步）。
 
 **引证**
 - 提交 `2e472fd`（2026-03-23，`fix(cuda): 用 GL_DYNAMIC_STORAGE_BIT 修复 CUDA interop 写入不持久化`）
@@ -450,7 +406,7 @@ CUDA kernel 与 GLSL compute 共享同一批 `ShaderStorageBuffer`。只要结�
 - `codex/019d1f4d/0267`（2026-03-24，`FrameTime p99 = 120.211 ms`、`SwapBuffers p99 = 114.560 ms`）
 - `codex/019d290b/0032`（2026-03-26，核查 `CudaEventElapsedMs` 是否内部同步）
 - `codex/019d290b/0074`（2026-03-26，「这是 `SwapBuffers/Present` 的周期性阻塞，不是录屏软件问题，也不是 `Map/Unmap/Readback` 那几项 CPU 开销」）
-- `codex/019d290b/0078` / `0079`（2026-03-26，「你的问题不是『同步写法不对』，是架构选错了」）
+- `codex/019d290b/0078` / `codex/019d290b/0079`（2026-03-26，「你的问题不是『同步写法不对』，是架构选错了」）
 - `codex/019d290b/0487`（2026-03-26，方案总览：渲染切 Vulkan + 仿真留 CUDA + External Memory/Timeline Semaphore）
 
 ---
@@ -458,13 +414,13 @@ CUDA kernel 与 GLSL compute 共享同一批 `ShaderStorageBuffer`。只要结�
 ### 4.4 Demo 打通后又被删掉：Vulkan-CUDA external interop 的完整生命周期
 
 **现象**
-`VulkanCudaInteropDemo` 从「跑通但黑屏」到「彩色螺旋粒子轨迹」经历了多轮修复：初始化顺序（`CreateDescriptorResources()` 在 `m_CommandPool` 创建之前就 `BeginSingleTimeCommands()`）、点列表点大小未定义、descriptor set 布局不匹配（shader 要 `set=1` UBO + `set=2` sampler，实际只绑了一个 set）。跑通后验收数据正常：9319 帧、`Status` 全 `ok`、`VkPresentMs avg≈0.1x ms`。
+`VulkanCudaInteropDemo` 从「跑通但黑屏」到「彩色螺旋粒子轨迹」经历了多轮修复：初始化顺序（`CreateDescriptorResources()` 在 `m_CommandPool` 创建之前就 `BeginSingleTimeCommands()`）、点列表点大小未定义、descriptor set 布局不匹配（shader 要 `set=1` UBO + `set=2` sampler，实际只绑了一个 set）。跑通后验收数据正常：9319 帧、`Status` 全 `ok`。
 
 **根因（为什么最终还是删了）**
 Demo 证明了机制可行，但它解决的问题（`SwapBuffers` stall）与**主渲染仍是 OpenGL** 的事实冲突：只要 Editor 画面还由 OpenGL 出，CUDA 就必须走 CudaGL 互操作，`vkext` 只能停在「入口 + 回退」的骨架状态。二期计划原文就写着「本期仍保持 Editor 主渲染为 OpenGL，粒子主路径默认继续 `CudaGL`，不做全渲染后端迁移」。
 
 **决策**
-2026-04-01 随整个 CUDA 目录一起删除。2026-07-10 恢复 CUDA 时**只恢复了 CudaGL 互操作**，Vulkan-CUDA 互操作与 `VulkanExternal` smoke kernel 没有回来。这条在代码里被显式注释固化：
+2026-04-01 随整个 CUDA 目录一起删除。2026-07-10 恢复 CUDA 时**只恢复了 CudaGL 互操作**，Vulkan-CUDA 互操作与 `VulkanExternal` smoke kernel 没有回来。这条在代码里被注释固化：
 
 > `// CUDA-GL 互操作是当前唯一启用路径。Vulkan-CUDA 互操作与 VulkanExternal smoke kernel 已随 commit a18fd0c（2026-04-01）整体移除——若未来重做再加变体。`
 
@@ -475,9 +431,9 @@ Demo 证明了机制可行，但它解决的问题（`SwapBuffers` stall）与**
 
 **引证**
 - `codex/019d290b/0411`（2026-03-26，定位初始化顺序 bug：`pAllocateInfo.commandPool = NULL`）
-- `codex/019d290b/0422` / `0436`（2026-03-26，点列表改小四边形，避免 Vulkan 下点大小未定义）
+- `codex/019d290b/0422` / `codex/019d290b/0436`（2026-03-26，点列表改小四边形，避免 Vulkan 下点大小未定义）
 - `codex/019d290b/0469`（2026-03-26，descriptor set 布局不匹配导致「纯背景」）
-- `codex/019d290b/0472` / `0485`（2026-03-26，「这次就对了」，彩色螺旋粒子轨迹）
+- `codex/019d290b/0472` / `codex/019d290b/0485`（2026-03-26，「这次就对了」，彩色螺旋粒子轨迹）
 - `codex/019d290b/0714`（2026-03-27，Demo 验收：9319 帧全 ok、时间线同步值校验通过）
 - `codex/019d290b/0744`（2026-03-27，二期：保持 Editor 主渲染 OpenGL，不做全渲染后端迁移）
 - `codex/019d290b/0808`（2026-03-27，工作区出现异常文件删除，必须停下来的那次事故）
@@ -489,24 +445,11 @@ Demo 证明了机制可行，但它解决的问题（`SwapBuffers` stall）与**
 
 ### 5.1 三个核函数在两侧的真实形态
 
-**现象（GLSL 侧）**
-`assets/shaders/sph_density.glsl` 与 `sph_force.glsl` 各自持有一份核函数，且**都返回向量形式**：
-
-```glsl
-// sph_density.glsl
-float poly6(float r2, float h)                          // u_Poly6Coeff * (h²-r²)³
-vec3  spikyGrad(vec3 diff, float dist, float h)          // u_SpikyCoeff*(h-dist)²*(diff/dist)
-// sph_force.glsl
-vec3  spikyGrad(vec3 diff, float dist, float h)          // 同上
-float viscLaplacian(float dist, float h)                 // -u_SpikyCoeff*(h-dist)
-float C_spline(float r, float h)                         // Akinci 表面张力核
-```
-
-**现象（CUDA 侧）**
-`CudaSPHPipeline.cu` 把同样的数学写成 `__device__ static` 函数，但**签名与形态不同**：
+**现象（两侧形态）**
+GLSL 侧（`sph_density.glsl` / `sph_force.glsl`）各持一份核函数，**都返回向量形式**：`float poly6(float r2, float h)`、`vec3 spikyGrad(vec3 diff, float dist, float h)`（内部完成 `diff/dist` 归一化）、`float viscLaplacian(float dist, float h)`、`float C_spline(float r, float h)`。
+CUDA 侧（`CudaSPHPipeline.cu`）用 `__device__ static` 写同样的数学，但签名与形态不同：
 
 ```cpp
-// CudaSPHPipeline.cu
 __device__ static float Poly6(float r2, float h2, float coeff)
 __device__ static float SpikyGrad(float r, float h, float coeff)   // 返回标量，只有 (h-r)² 部分
 __device__ static float ViscLaplacian(float r, float h, float spikyCoeff)
@@ -517,17 +460,16 @@ __device__ static float CSpline(float r, float h)
 
 | 维度 | GLSL | CUDA |
 |---|---|---|
-| 系数来源 | `uniform float u_Poly6Coeff` / `u_SpikyCoeff`，或从 UBO `u_GridParams.z/.w` 取 | 作为函数参数 `coeff` 传入（来自 `SPHParams` 结构体按值传递） |
+| 系数来源 | `uniform u_Poly6Coeff` / `u_SpikyCoeff`，或从 UBO `u_GridParams.z/.w` 取 | 作为函数参数 `coeff` 传入（来自 `SPHParams` 按值传递） |
 | `h` 的处理 | 函数内现算 `float h2 = h * h` | `Poly6` 直接收 `h2`，避免重复平方 |
-| 向量的位置 | 核函数内部完成 `diff/dist` 归一化，返回 `vec3` | `SpikyGrad` 只返回标量，方向在**调用点**乘 `rx * invR` |
-| 内联/常量 | GLSL 编译器内联，`const float PI` 在 shader 里 | `__device__ static`（内部链接），`constexpr float PI` |
-| 早期退出 | `if (r2 >= h2) return 0.0;` | `if (r2 >= h2) return 0.0f;`（同构） |
+| 向量的位置 | 函数内部归一化后返回 `vec3` | `SpikyGrad` 只返回标量，方向在**调用点**乘 `rx * invR` |
+| 内联/常量 | GLSL 编译器内联，`const float PI` | `__device__ static`（内部链接），`constexpr float PI` |
 
 **决策**
-**不改形态差异**，改的是「把差异写清楚」。文档层面用「GL Compute 与 CUDA Kernel 逐项对照」专题把每个 pass 的等价关系列出来，明确哪些是数学等价、哪些只是工程实现不同（例如 `Blelloch scan` 对 `CUB ExclusiveSum`、`MemoryBarrier` 对 `map/unmap + stream`）。
+**不改形态差异**，改的是「把差异写清楚」：用「GL Compute 与 CUDA Kernel 逐项对照」专题把每个 pass 的等价关系列出来，明确哪些是数学等价、哪些只是工程实现不同（如 `Blelloch scan` 对 `CUB ExclusiveSum`、`MemoryBarrier` 对 `map/unmap + stream`）。
 
 **原因**
-强求「两边的核函数函数体逐字一致」会伤害性能（CUDA 侧把标量与方向拆开是为了让 `(h-r)²` 与方向计算分别被复用/外提）。所以要守住的是**数学等价**，而不是**代码同形**。后来的性能优化正是在这个自由度上做的：把 `SpikyGrad` 里重算的 `(h-r)` 与 `ViscLaplacian` 合并，把 `a/b` 改成 `a*(1/b)`——数值差异在 1 ulp 量级，远低于用例容差。
+强求「两边函数体逐字一致」会伤害性能（CUDA 侧把标量与方向拆开，是为了让 `(h-r)²` 与方向计算分别被复用/外提）。要守住的是**数学等价**，不是**代码同形**。后来的性能优化正是在这个自由度上做的：把 `SpikyGrad` 里重算的 `(h-r)` 与 `ViscLaplacian` 合并、把 `a/b` 改成 `a*(1/b)`——数值差异在 1 ulp 量级，远低于用例容差。
 
 **引证**
 - `codex/019d1a09/0677`（2026-03-23，「还差两块关键证据：GPU shader 里的核函数实现，以及 `ParticleSystemGPU` 里实际怎么切 `WCSPH / PCISPH / CUDA` 路径」）
@@ -650,20 +592,23 @@ WCSPH 密度均值 OpenGL 910.568 / CUDA 910.598 / Vulkan 910.569；PCISPH OpenG
 关键证据来自 Vulkan：Vulkan/PCISPH 在 5000 / 10000 / 20000 / 50000 四个规模上**与 OpenGL 精确一致**（1666.915 / 1826.797 / 1830.245 / 2044.572）。这排除了「公共初态有误」「Vulkan/OpenGL 参考定义有问题」「GPU 时间戳或执行顺序导致统计假象」三个假设，**把失配锁定在 CUDA PCISPH kernel/调度路径**。
 
 **决策（流程上的，比技术更重要）**
-不改门槛、不挑数据，让矩阵先跑完：门槛**事先冻结**（0.1% 密度相对容差），超出即判无效、**不事后放宽**；偏差在重复之间高度稳定（第 2 次仍为 1996.066），说明是**确定性的算法差异**而非并发/驱动噪声；只重跑失败组，已通过的 25 个分组不重跑；保留「修复前」汇总作为对照，证明正确性门槛捕获的是真实错误而非统计脚本问题。
+不改门槛、不挑数据，让矩阵先跑完：门槛**事先冻结**（0.1% 密度相对容差），超出即判无效、**不事后放宽**；只重跑失败组，已通过的 25 个分组不重跑；保留「修复前」汇总作为对照。
+
+**原因**
+偏差在重复之间高度稳定（第 2 次仍为 1996.066），说明是**确定性的算法差异**而非并发/驱动噪声——只有先排除噪声，才敢把「CUDA kernel 路径」定为待查对象；保留修复前汇总，则是为了让正确性门槛能证明自己捕获的是真实错误而非统计脚本问题。
 
 **引证**
 - `codex/019f791d/0635`（2026-07-19，「5000 粒子组……相对差约 0.28%，超过已冻结的 0.1% 门槛。这组即使更快也会被判无效」）
-- `codex/019f791d/0640` / `0645`（2026-07-19，10000 组反而对齐，「5000 组更像特定规模下的数值分叉」；「不是简单的误差随规模单调放大」）
+- `codex/019f791d/0640` / `codex/019f791d/0645`（2026-07-19，10000 组反而对齐，「5000 组更像特定规模下的数值分叉」；「不是简单的误差随规模单调放大」）
 - `codex/019f791d/0656`（2026-07-19，50000 组「偏差约 2.37%，明确不通过」）
-- `codex/019f791d/0717` / `0734` / `0764`（2026-07-19，Vulkan 三个规模与 OpenGL 精确一致，「失配在 CUDA PCISPH kernel/调度路径」）
+- `codex/019f791d/0717` / `codex/019f791d/0734` / `codex/019f791d/0764`（2026-07-19，Vulkan 三个规模与 OpenGL 精确一致，「失配在 CUDA PCISPH kernel/调度路径」）
 
 ---
 
 ### 6.3 真正的根因：位置积分被做了两次
 
 **现象**
-定位到 CUDA 独有之后，对照两侧的 pass 语义，差异只剩一处。
+Vulkan 在四个规模上都与 OpenGL 精确一致，只剩 CUDA 偏离；对照两侧 pass 语义后，差异只集中在一处。
 
 **根因**
 **两条后端对「位置由谁写、写几次」的理解不同：**
@@ -679,7 +624,7 @@ WCSPH 密度均值 OpenGL 910.568 / CUDA 910.598 / Vulkan 910.569；PCISPH OpenG
 
 - **CUDA（错误）**：`PCISPHApplyKernel` **只写了速度**；随后 `FluidSimulateKernel` 用最终速度**又积分了一次位置**。而且 PCISPH 模式下重力已经在 init pass 里叠加过，simulate 里再加一次。
 
-**为什么这个差异会「随规模放大但不单调」**
+**为什么这个差异会「随规模放大但不单调」（根因续）**
 位置积分多一次 → 每步位移偏大 → 高密度/大位移区域的邻居集合偏差 → 密度偏差。偏差幅度取决于该规模下的粒子分布与位移是否刚好跨过 `h` 的临界点，所以出现「5000 失败、10000 通过、20000 又失败」的非单调模式，和矩阵观察完全吻合。
 
 **决策**
@@ -692,42 +637,48 @@ WCSPH 密度均值 OpenGL 910.568 / CUDA 910.598 / Vulkan 910.569；PCISPH OpenG
    `// 粒子系统的 simulate pass 仍负责位置积分；仅 FluidSystemGPU 使用 PCISPH 预测位置。`
 
 **原因（为什么是「加开关」而不是「统一改成一种」）**
-因为**两条入口的既有约定本来就不同**：流体的 simulate 是「纯约束 + 边界」，位置由 apply 交付；粒子的 simulate 一直负责位置积分。强行统一会让粒子路径的行为也跟着变，而粒子管线当时还没纳入 benchmark。所以修法是「**让同一条入口内部自洽，而不是让两条入口互相看齐**」——这也是把改动压到 4 文件 33 行的原因。修复过程中还撤销过一次自动格式化产生的 500 多行无关变动，以保持提交最小。
+因为**两条入口的既有约定本来就不同**：流体的 simulate 是「纯约束 + 边界」，位置由 apply 交付；粒子的 simulate 一直负责位置积分。强行统一会让粒子路径的行为也跟着变，而粒子管线当时还没纳入 benchmark。所以修法是「**让同一条入口内部自洽，而不是让两条入口互相看齐**」——这也是能把改动压到 4 文件 33 行的原因。修复过程中还撤销过一次自动格式化产生的 500 多行无关变动，以保持提交最小。
 
 **验证链条（这是这段最值得抄的部分）**
 
-1. 用修复前失败的**最短组合**复现：5000 粒子、120 验证步（耗时短、偏差 0.28% 足够明显）。
-2. 修复后同一组合：CUDA 与 OpenGL 的平均密度**都是 1666.91542**，偏差从 0.28% 降到几乎为零；CUDA Compute 约 1.96× 加速。
-3. 通过后才重跑正式失败组：1000 组五次全对齐 911.151；5000 组恢复 1666.915；10000 组 1826.797；20000 组 1830.245；50000 组五次全为 2044.572（修复前 1996.066，2.37% 偏差消失）。
+1. 用修复前失败的最短组合复现：5000 粒子、120 验证步（耗时短、偏差 0.28% 足够明显）。
+2. 修复后同一组合：CUDA 与 OpenGL 平均密度**都是 1666.91542**，偏差从 0.28% 降到几乎为零；CUDA Compute 约 1.96× 加速。
+3. 通过后才重跑正式失败组：1000 组 911.151；5000 组 1666.915；10000 组 1826.797；20000 组 1830.245；50000 组五次全为 2044.572（2.37% 偏差消失）。
 4. 因数值演化变了，50000 粒子的**旧性能样本全部作废**，不能复用旧耗时。
 
 **引证**
 - `codex/019f791d/0775`（2026-07-19，根因原文：「GLSL 的 apply pass 会把『最终预测位置』写回粒子，并让后续 simulate 只做阻尼/边界；CUDA apply 只写了速度，随后 simulate 又用最终速度重新积分位置」）
 - `codex/019f791d/0784`（2026-07-19，「同时补齐 apply 的预测位置写回和 simulate 的 PCISPH 模式分支，确保位置只按参考流程更新一次」）
 - `codex/019f791d/0829`（2026-07-19，自动格式化产生 500 多行无关变动，只撤销机械改动）
-- `codex/019f791d/0834`（2026-07-19，「4 个文件、33 行新增的最小改动」「粒子系统暂保留原有位置积分策略」）
+- `codex/019f791d/0834`（2026-07-19，「4 个文件、33 行新增的最小改动」）
 - `codex/019f791d/0846`（2026-07-19，针对性回归通过：两端都是 1666.91542）
-- `codex/019f791d/0853` / `0858` / `0867` / `0882` / `0909`（2026-07-19，1000 / 5000 / 20000 / 50000 逐组恢复参考值）
+- `codex/019f791d/0853` / `codex/019f791d/0858` / `codex/019f791d/0867` / `codex/019f791d/0882` / `codex/019f791d/0909`（2026-07-19，1000 / 5000 / 20000 / 50000 逐组恢复参考值）
 - `codex/019f791d/0885`（2026-07-19，「由于数值修复改变了每帧位置演化，50000 粒子的旧性能样本也必须全部替换」）
 - `codex/019f791d/0913`（2026-07-19，最终汇总 30/30 组有效、150 000 条样本、越界数为 0）
 - 提交 `94f6091`（2026-07-19 18:33，`fix(cuda): 对齐 PCISPH 粒子位置积分`）
 
-> **提交号说明**：`5bd5f87`（2026-07-19，`fix(cuda): align PCISPH position integration`，英文提交信息）与 `94f6091`（同日，中文提交信息）是**同一份改动**——两者 tree 相同，`94f6091` 是在主线分支上以中文提交信息重放后的结果。语料里记录的是 `5bd5f87`，`git log` 在 `main` 上查到的是 `94f6091`。引用时以代码所在分支为准。
+> **提交号说明**：`5bd5f87`（2026-07-19，英文提交信息）与 `94f6091`（同日，中文提交信息）是**同一份改动**——两者 tree 相同，`94f6091` 是在主线上以中文提交信息重放的结果。语料里记录的是 `5bd5f87`，`git log` 在 `main` 上查到的是 `94f6091`。
 
 ---
 
 ### 6.4 对齐的第二梯队：刚体碰撞、存活列表、NaN 传播
 
-`94f6091` 只是 PCISPH 那一条。2026-08-22 一天内还补齐了三处「GL 早就这么干、CUDA 没跟上」的语义差：
+**现象**
+`94f6091` 只是 PCISPH 那一条。2026-08-22 一天内又补齐了三处「GL 早就这么干、CUDA 没跟上」的语义差，现象分别是：粒子被误算/漏算、刚体碰撞只有罚力没有硬投影、NaN 粒子经密度扩散污染整个邻域。
+
+**根因（三条同源）**
+三处都是「GL 侧先做对了某一件事，CUDA 侧在移植时漏了」：索引约定没带过来、罚力与硬投影的语义差、以及完全没有 NaN 防护（边界反射对 NaN 比较恒为 false，拦不住）。
+
+**决策（逐条修法）**
 
 **（a）SPH 内核经存活列表间接索引**
-CUDA SPH 路径原先把池数组前 `aliveCount` 个直接当活粒子，而死亡回收后活/死粒子在池内**交错**——导致死粒子被误算、池后段活粒子被漏算。GL 路径全程经 `aliveIndices` 间接寻址，没这个问题。修法：为 `HashKernel` / `Density` / `Force` / `PCISPH` 全部内核增加可选 `d_alive` 参数，非空时外层经 `pid = d_alive[i]` 取池索引、邻居经 `d_alive[sorted[s]]` 二级间接；流体路径传 `nullptr` 保持原行为。
+CUDA SPH 路径原先把池数组前 `aliveCount` 个直接当活粒子，而死亡回收后活/死粒子在池内**交错**。为 `HashKernel` / `Density` / `Force` / `PCISPH` 全部内核增加可选 `d_alive` 参数，非空时外层经 `pid = d_alive[i]` 取池索引、邻居经 `d_alive[sorted[s]]` 二级间接；流体路径传 `nullptr` 保持原行为。
 
 **（b）WCSPH 刚体碰撞补齐硬投影**
-GL 在 `sdf < 0` 时把粒子**硬投影**回表面并消除内向法向速度分量（`sph_force.glsl` 的 Hard projection），CUDA 侧此前只有罚力。修法：`ComputeRigidBodyForce` 改为按引用接收位置/速度，新增 `hardProjection` 开关，投影修正即时写回粒子池并在多刚体迭代间传播；`PCISPHForceKernel` 传 `false`——因为 `sph_pcisph_force.glsl` 迭代期不做投影。
+GL 在 `sdf < 0` 时把粒子**硬投影**回表面并消除内向法向速度分量（`sph_force.glsl` 的 Hard projection），CUDA 侧此前只有罚力。`ComputeRigidBodyForce` 改为按引用接收位置/速度，新增 `hardProjection` 开关，投影修正即时写回粒子池并在多刚体迭代间传播；`PCISPHForceKernel` 传 `false`——因为 `sph_pcisph_force.glsl` 迭代期不做投影。
 
 **（c）NaN 粒子按后端语义处理**
-此前模拟链路无任何 `isnan`/`isinf` 防护：一个 NaN 粒子会经密度/压力扩散到整个邻域，且边界反射对 NaN 比较恒为 false，拦不住。修法分两类——**粒子系统（有生命周期）**检测 `pos/vel/life` 异常即置 `life=0` 入 dead list，由 compact 自然回收（NaN `life` 单独判死，避免绕过全部分支）；**流体（全池常驻）**把异常粒子钳回边界盒中心并清零速度。
+分两类：**粒子系统（有生命周期）**检测 `pos/vel/life` 异常即置 `life=0` 入 dead list，由 compact 自然回收（NaN `life` 单独判死，避免绕过全部分支）；**流体（全池常驻）**把异常粒子钳回边界盒中心并清零速度。
 
 **原因（这三条的共同结构）**
 全部是「GL 侧先做对了某一件事，CUDA 侧在移植时漏了」。它们的发现方式也不是读代码，而是**先有跨后端数值对照，再回头找差异**——这正是 `c801216` / `94f6091` 建立起来的机制红利。后来还专门加了 `ENGINE_PARTICLE_EQUIV_SMOKE` 自检：同一确定性初始态强制 GL 与 CUDA 各跑 60 帧，对比最大位置/速度偏差。它的判定依据值得记：**原子散射使邻居遍历顺序逐帧不定，逐位一致不可达**，只能按容差判（0.05 m / 0.5 m·s⁻¹）；但结构性分歧（alive-list 误索引、边界力语义差）会在数十帧内放大出 O(1) 级偏差，因此能被稳定捕获。
@@ -738,7 +689,7 @@ GL 在 `sdf < 0` 时把粒子**硬投影**回表面并消除内向法向速度�
 - 提交 `c331b27`（2026-08-22，`NaN 粒子按后端语义剔除或钳回，阻断邻域传染`）
 - 提交 `d76e39e`（2026-08-22，`新增跨后端等价性冒烟自检（ENGINE_PARTICLE_EQUIV_SMOKE）`）
 - `codex/019cea1f/0071`（2026-03-14，更早一例同类问题：重构后 `ParticleSystemGPU` 从「只上传有 `RigidBodyComponent` 的实体」变成上传所有碰撞器，语义被悄悄改了）
-- `codex/019cea1f/0079` / `0133`（2026-03-14，给共享上传 helper 加过滤模式，只在粒子调用点启用，流体保持「所有碰撞器都参与」）
+- `codex/019cea1f/0079` / `codex/019cea1f/0133`（2026-03-14，给共享上传 helper 加过滤模式，只在粒子调用点启用，流体保持「所有碰撞器都参与」）
 
 ---
 
@@ -747,11 +698,10 @@ GL 在 `sdf < 0` 时把粒子**硬投影**回表面并消除内向法向速度�
 ### 7.1 记忆 vs 代码：这条 P0 已经关掉了
 
 **现象（记忆里怎么写的）**
-`.claude` 项目记忆 `sph-known-issues.md` 把这条列为 **P0 #1「GLSL vs CUDA WCSPH 边界力密度除法不一致（仍开放）」**：
+`.claude` 项目记忆 `sph-known-issues.md` 把它列为 **P0 #1「GLSL vs CUDA WCSPH 边界力密度除法不一致（仍开放）」**：GLSL 是 `(fPressure*warmup + fViscosity + fSurfaceTension) / densityI + fBoundary`（边界力不除密度），而 CUDA 当时把 `+ fBoundary` 也放进了 `/ densityI`。影响是 CUDA 端边界力被密度稀释约 1000 倍（`densityI ≈ restDensity`），对刚体的碰撞响应显著弱于 GLSL 端。
 
-- GLSL：`accel = (fPressure*warmup + fViscosity + fSurfaceTension) / densityI + fBoundary`——边界力不除密度
-- CUDA（当时 line 610-613）：`accel = (fPressure*warmup + fViscosity + fSurfaceTension + fBoundary) / densityI`——边界力除以密度
-- 影响：CUDA 端边界力被密度稀释约 1000 倍（`densityI ≈ restDensity`），对刚体的碰撞响应显著弱于 GLSL 端
+**根因（这条「不一致」是怎么来的）**
+CUDA 侧在移植 `sph_force.glsl` 时，把边界力与 SPH 力一起放进了 `/ densityI`；而 GLSL 一直把它当作**直接加速度**加在密度除法之后。两者相差约 ρᵢ 倍（≈1000），所以碰撞响应被稀释。
 
 **真实状态（代码为准）**
 **WCSPH 侧已于 2026-08-22 修复**（提交 `24debb1`，`fix(cuda): WCSPH 边界力移出密度除法对齐 GL 语义`）：
@@ -762,8 +712,6 @@ GL 在 `sdf < 0` 时把粒子**硬投影**回表面并消除内向法向速度�
 // 边界碰撞力作为直接加速度不除密度——保证碰撞力足以抵抗高速穿透，
 // 与 sph_force.glsl 的 SPH 加速度组装方式一致
 float ax = (fpx * warmup + fvx + fsx) / densityI + fbx;
-float ay = (fpy * warmup + fvy + fsy) / densityI + fby;
-float az = (fpz * warmup + fvz + fsz) / densityI + fbz;
 ```
 
 GLSL 侧一直是同样的形式（`sph_force.glsl:354`），所以现在两端一致。
@@ -772,38 +720,40 @@ GLSL 侧一直是同样的形式（`sph_force.glsl:354`），所以现在两端�
 `CudaSPHPipeline.cu:1231-1233` 仍是 `fpx * warmup + fbx / densityI`，`sph_pcisph_force.glsl:291` 也是 `fPressure * warmup + fBoundary / densityI`。`24debb1` 的提交信息明确写了：**「`PCISPHForceKernel` 经核对两端本就一致，不改。」** 原因是 PCISPH 的 `fPressure` 在 `e081de4`（2026-03-21）改造后**已经是加速度量级**（改用 Solenthaler 2009 的 `P/ρ²` 形式并移除了多余的 `/densityI`），所以压力项不再除密度、边界力仍需除密度——这是有意的量纲设计，不是遗漏。
 
 **决策**
-文档层面按代码更正记忆里的状态，并保留演进：**「2026-07-18 记为未修复 → 2026-08-22 修复」**。
+文档按代码更正记忆状态，并把这条 P0 从「仍开放」改为「已修（`24debb1`）」；PCISPH 侧标注为「有意设计，非缺陷」。
 
-**原因（为什么值得单独记一条）**
-这是「项目记忆会过期」的最好例证。`sph-known-issues.md` 的 P0 #1 记录于 2026-07-18；`24debb1` 提交于 2026-08-22；而那份记忆的抬头写的是「2026-07-18 审查，2026-07-21 更新」——**记忆停在修复前一个月**。同文件里的 P0 #2（CUDA PCISPH 压力上限）倒是标了「✅ 已修复」并引用了 `94f6091`，说明更新是逐条做的、漏了一条。
+**原因**
+这是「项目记忆会过期」的最好例证，也是本文坚持「代码为准」的原因：`sph-known-issues.md` 抬头写「2026-07-18 审查，2026-07-21 更新」——**记忆停在修复前一个月**。同文件里的 P0 #2（CUDA PCISPH 压力上限）倒是标了「✅ 已修复」并引用 `94f6091`，说明更新是逐条做的、漏了一条。保留演进（2026-07-18 记为未修复 → 2026-08-22 修复）比直接改写更有价值，因为它记录了「记忆本身会腐烂」这件事。
 
 **引证**
 - `.claude` 项目记忆 `sph-known-issues.md` P0 #1（2026-07-18 记录，「仍开放」）
 - 提交 `24debb1`（2026-08-22 17:23，`fix(cuda): WCSPH 边界力移出密度除法对齐 GL 语义`）
-- 提交 `e081de4`（2026-03-21，`PCISPH 压力梯度改用 Solenthaler 2009 P/ρ² 形式`，「`fPressure` 语义从力变为加速度，移除多余的 `/densityI`」）
-- 代码事实：`Engine/Platform/CUDA/CudaSPHPipeline.cu:803-808`（WCSPH）与 `:1230-1233`（PCISPH）；`assets/shaders/sph_force.glsl:352-354`；`assets/shaders/sph_pcisph_force.glsl:290-291`
+- 提交 `e081de4`（2026-03-21，「`fPressure` 语义从力变为加速度，移除多余的 `/densityI`」）
+- 代码事实：`CudaSPHPipeline.cu:803-808`（WCSPH）与 `:1230-1233`（PCISPH）；`sph_force.glsl:352-354`；`sph_pcisph_force.glsl:290-291`
 
 ---
 
 ### 7.2 这条 bug 为什么能藏四个月
 
 **现象**
-这条不一致从 2026-03 的 CUDA SPH 落地一直活到 2026-08，期间跨过了：单位测试、三后端语义对齐（`c801216`）、PCISPH 位置积分修复（`94f6091`）、正式 30 组矩阵。
+这条不一致从 2026-03 的 CUDA SPH 落地一直活到 2026-08，期间跨过了单元测试、三后端语义对齐（`c801216`）、PCISPH 位置积分修复（`94f6091`）、正式 30 组矩阵。
 
-**根因（三层原因叠加）**
+**根因（三层叠加）**
 
-1. **基准场景不触发**。三后端 benchmark 的流体是「全池常驻 + 边界盒」，**没有刚体**。边界力在 `rigidBodyCount == 0` 时恒为零，所以「除以零密度」还是「除以 1000」完全等价——benchmark 的正确性门禁对它**结构性免疫**。
-2. **视觉上表现为「弱」而非「错」**。碰撞响应被稀释 1000 倍的结果是粒子穿模/贴不住刚体，而不是 NaN 或飞散。这类现象在编辑器里很容易被归因为「参数没调好」。
-3. **密度除法这一层没有单测**。SPH 的 26 个数学验证测试覆盖的是核函数、SDF、压力公式、PCISPH δ——都是**纯数学**；「哪一项该除密度」是**组装语义**，而组装逻辑在 kernel 内部，不在可测试的 header-only 里。
+1. **基准场景不触发**。三后端 benchmark 的流体是「全池常驻 + 边界盒」，**没有刚体**；边界力在 `rigidBodyCount == 0` 时恒为零，所以「除以零密度」还是「除以 1000」完全等价——benchmark 的正确性门禁对它**结构性免疫**。
+2. **视觉上表现为「弱」而非「错」**。碰撞响应被稀释 1000 倍的结果是粒子穿模/贴不住刚体，而不是 NaN 或飞散，在编辑器里很容易被归因为「参数没调好」。
+3. **密度除法这一层没有单测**。SPH 的 26 个数学验证测试覆盖核函数、SDF、压力公式、PCISPH δ——都是**纯数学**；「哪一项该除密度」是**组装语义**，逻辑在 kernel 内部，不在可测试的 header-only 里。
 
 **决策（后来的补强）**
-- 用 `ENGINE_PARTICLE_EQUIV_SMOKE` 做跨后端等价性冒烟：`alive-list 误索引、边界力语义差异等结构性分歧会在数十帧内放大出 O(1) 级偏差`——这正是为这类 bug 设计的手段。
-- 在 `docs/ai-dev-history` 索引里把这条提炼成一句可复用结论：「CUDA/GL/Vulkan 三后端求解语义必须逐项对齐，任何一处不一致（积分顺序、密度除法、边界力）都会让 benchmark 数据失去可比性」。
+用 `ENGINE_PARTICLE_EQUIV_SMOKE` 做跨后端等价性冒烟——「alive-list 误索引、边界力语义差异等结构性分歧会在数十帧内放大出 O(1) 级偏差」，正是为这类 bug 设计的手段。同时在文档索引里把这条提炼成可复用结论：「CUDA/GL/Vulkan 三后端求解语义必须逐项对齐，任何一处不一致（积分顺序、密度除法、边界力）都会让 benchmark 数据失去可比性」。
+
+**原因**
+单靠 benchmark 门禁抓不到它——门禁覆盖的是密度与越界，不覆盖刚体碰撞响应；单靠数学单测也抓不到，因为错的不是公式而是**组装语义**。唯一的通用手段是「跨后端等价性自检 + 结构性分歧的容差判定」。
 
 **引证**
 - 提交 `d76e39e`（2026-08-22，等价性冒烟自检，「现有 A/B 框架只做逐帧后端轮换比计时，无法发现 GL/CUDA 语义分歧」）
 - `claude-code/ses_2bbf/0000`（2026-03-31，批评「测试只覆盖了基础容器，核心模块（渲染管线、物理碰撞、SPH、CUDA 互操作）没有单元测试」）
-- `claude-code/ses_2bbe/0000`（2026-03-31，规划补测试时列入的优先级模块：反射系统、序列化、物理碰撞、SPH 核函数、资源加载）
+- `claude-code/ses_2bbe/0000`（2026-03-31，规划补测试时列入的优先级模块：反射、序列化、物理碰撞、SPH 核函数、资源加载）
 
 ---
 
@@ -945,28 +895,19 @@ CUDA 用了 CUB 这种「生态工具链自带的高性能实现」，而 GL 侧
 
 ---
 
-### 8.6 扫描上限的显式拦截（已并入 8.4）
-
-内容已合并到 [8.4](#84-前缀和cub-devicescan-与手写三-pass-blelloch含单-workgroup-上限)，此处不再重复。
-
----
-
 ## 九、性能与一致性的权衡：哪些优化被放弃、为什么
 
-### 9.1 放弃：Vulkan-CUDA external interop 整条线
+**现象 / 根因（一句话版）**
+CUDA sidecar 里出现过三处「能跑但代价不明」的东西：一条自证可行的 Vulkan-CUDA 互操作线、一套为现场演示而生的 A/B 框架、以及一个为对齐而牺牲精度的迭代策略。它们的共同根因是「**能力已经做出来了，但它服务的场景与当前架构前提不符**」。
 
-见 4.4。这条的取舍逻辑很干脆：**它解决的是 OpenGL 出图时的 stall，而主渲染没切 Vulkan，所以它的前提不成立**。留下一个「能跑但没人用」的并行后端只会让开关长期处于「有分支、无使用者」状态。
+**决策**：**已经放弃的三条**，以及各自的原因：
 
-### 9.2 放弃：把「奇偶帧自动交替后端」当成论文数据
-
-**现象**
-`ParticleSystemGPU` 里有一整套 A/B 框架：`ENGINE_PARTICLE_AB_FORCE_GL` 环境变量、UI 开关、`ABConfigSource` 来源追踪（Env / UI / Default）、以及「偶数帧跑 CUDA、奇数帧跑 GL Compute，同屏两路 ms 形成实时对比」的自动交替模式。
-
-**根因 + 决策**
-这套东西是**现场演示**用的，不是测量用的。一旦拿去做论文数据，就会引入「同一帧里两条路径互相影响」的污染。所以正式数据一律改成「同一个可执行文件分三次独立运行，使用相同的确定性初始粒子状态，最后合并 CSV」；「奇偶帧自动交替」只保留作现场演示。
+- **Vulkan-CUDA external interop 整条线**（见 4.4）：它解决的是 OpenGL 出图时的 stall，而主渲染没切 Vulkan，前提不成立。留下「能跑但没人用」的并行后端只会让开关长期处于「有分支、无使用者」状态。
+- **把「奇偶帧自动交替后端」当论文数据**：`ParticleSystemGPU` 里那套 A/B 框架（`ENGINE_PARTICLE_AB_FORCE_GL` 环境变量、UI 开关、`ABConfigSource` 来源追踪、「偶数帧跑 CUDA、奇数帧跑 GL」）是**现场演示**用的。拿去做论文数据会引入「同一帧里两条路径互相影响」的污染，所以正式数据一律改成「同一可执行文件分三次独立运行 + 相同确定性初态 + 合并 CSV」。
+- **PCISPH 迭代用预测位置重建网格**（见 6.1）：为对齐牺牲精度，详见 9.1。
 
 **原因**
-这是三分法：**交互演示要的是「看得见的对比」，实验测量要的是「互不干扰的独立运行」**。用同一套机制满足两者，必然两头都不达标。
+这是三分法：**交互演示要「看得见的对比」，实验测量要「互不干扰的独立运行」**，而精度与可比性在 benchmark 里不可兼得——用同一套机制满足多个场景，必然每个都不达标。
 
 **引证**
 - `claude-code/ses_2bbf/0000`（2026-03-31，批评原文：「`ParticleSystemGPU` 里有完整的 A/B 测试框架（环境变量、UI 开关、默认值、来源追踪），认为应该直接确定正确实现而不是让用户选择」）
@@ -975,20 +916,24 @@ CUDA 用了 CUB 这种「生态工具链自带的高性能实现」，而 GL 侧
 
 ---
 
-### 9.3 放弃：PCISPH 迭代用预测位置重建网格（为了对齐，牺牲精度）
+### 9.1 放弃：PCISPH 迭代用预测位置重建网格（为了对齐，牺牲精度）
 
-见 6.1。`c801216` 把 CUDA 与 Vulkan 的 `usePredictedPos` 全部改为恒 `0`，注释直白：
+**现象**
+`c801216` 之前，CUDA 与 Vulkan 在 PCISPH 迭代 `iter > 0` 时会用预测位置**重建**空间网格，而 OpenGL 基准不重建——三条实现各跑各的，无法比较。
+
+**根因**
+「重建网格」在物理上更准（位移大时查格不漏邻居），但它是一个**算法差异**而非实现差异，混进 benchmark 就变成了混淆变量。
+
+**决策**
+把 CUDA 与 Vulkan 的 `usePredictedPos` 全部改为恒 `0`：
 
 ```cpp
 // 与 OpenGL 基准路径一致：所有迭代复用原始位置构建的网格。
 ip.usePredictedPos = 0;
 ```
 
-**代价（明确记录，不退让）**
-所有迭代复用同一个 grid（基于原始位置构建），Density 和 Force 使用原始位置做 cell 查找。当实际位移 > `smoothingRadius` 时，cell 查找遗漏真正邻居，密度计算误差累积。小 `dt` 场景通常安全，大 `dt`/高速场景精度下降。
-
-**原因**
-对 benchmark 而言「可比」优先于「更准」。若允许 CUDA 用预测位置重建网格而 GL 不重建，测出来的就是两个不同算法。这条代价还在 `90317ed` 里留下一个守卫：PCISPH force 复用 AABB 剔除时必须显式加 `!ip.usePredictedPos`——因为「本 kernel 的 cell 查找恒用原始位置、而距离计算在 `usePredictedPos` 时改用预测位置，两者一旦不同，格盒就不再是邻居位置的界、剔除会漏掉真实邻居」。
+**代价（明确记录，不退让）+ 原因**
+所有迭代复用同一个 grid（基于原始位置构建），Density 和 Force 用原始位置做 cell 查找；当实际位移 > `smoothingRadius` 时会漏真正邻居，密度误差累积。小 `dt` 通常安全，大 `dt`/高速场景精度下降。**原因是对 benchmark 而言「可比」优先于「更准」**——若允许 CUDA 重建而 GL 不重建，测出来的就是两个不同算法。这条代价还在 `90317ed` 里留下一个守卫：PCISPH force 复用 AABB 剔除时必须显式加 `!ip.usePredictedPos`，因为「本 kernel 的 cell 查找恒用原始位置、而距离计算在 `usePredictedPos` 时改用预测位置，两者一旦不同，格盒就不再是邻居位置的界、剔除会漏掉真实邻居」。
 
 **引证**
 - 提交 `c801216`（2026-07-19，三后端统一 `usePredictedPos = 0`）
@@ -997,9 +942,16 @@ ip.usePredictedPos = 0;
 
 ---
 
-### 9.4 折中：AABB 剔除只在安全条件下开启
+### 9.2 折中：AABB 剔除只在安全条件下开启
 
-见 8.3。这里体现的是一个**通用模式**：优化前先把「优化成立的前提」写成可执行的布尔条件，而不是写在注释里。
+**现象**
+逐格 AABB-球剔除能省掉大量无效邻居读取，但它的正确性依赖一个几何前提；第一版把这个前提写成了「粒子云跨度小于 `gridSize` 个 cell」。
+
+**根因**
+「这条前提不存在」——剔除的正确性约束与粒子分布无关，是纯网格几何条件 `(gridSize-2)·cell_size >= h`（推导见 8.3）。前提写错，注释与代码守卫就都错了。
+
+**决策**
+把前提写成**可执行的布尔条件**而不是注释（见 8.3）：
 
 ```cpp
 cullable = (p.gridSize >= 3) && ((float)(p.gridSize - 2) * cs >= h)
@@ -1013,7 +965,10 @@ cullable = (p.gridSize >= 3) && ((float)(p.gridSize - 2) * cs >= h)
 
 ---
 
-### 9.5 被接受的性能收益记录（供对照「什么值得做」）
+### 9.3 被接受的性能收益记录（供对照「什么值得做」）
+
+**现象**
+优化不是都值得做：同一套手法在 WCSPH 上收益明显，搬到 PCISPH 上却接近噪声。
 
 | 优化 | 收益 | 判定 |
 |---|---|---|
@@ -1021,8 +976,14 @@ cullable = (p.gridSize >= 3) && ((float)(p.gridSize - 2) * cs >= h)
 | 同两招搬到 PCISPH force | 50k: `0.9702 → 0.9042 ms`（1.073×）；10k: 1.019× | 50k **PASS**、10k **UNCHANGED** |
 | `cellSize` 2h → h | 扫描体积 `216h³ → 27h³`，约 8 倍无效遍历消除 | 采纳（代价：覆盖 `±12.8m → ±3.2m`） |
 
-**一个必须一起记的方法论**
-PCISPH 那轮的收益只有 WCSPH 的 1/3.7 与 1/9.3，原因是「PCISPH force 每个候选只算压力一项、读数量远少于 WCSPH 的压力+粘性+表面张力，被剔除候选能省下的绝对工作量本来就小」。**并且**该轮未改动的 `pcisph_init` / `pcisph_density` / `density` 也读作 1.03~1.04，「即本会话整体比基线快约 2~3%，总分越带有一部分来自该偏移而非代码收益」——测量者主动标注了归因污染。
+**根因**
+PCISPH 那轮收益只有 WCSPH 的 1/3.7 与 1/9.3——因为「PCISPH force 每个候选只算压力一项、读数量远少于 WCSPH 的压力+粘性+表面张力，被剔除候选能省下的绝对工作量本来就小」。
+
+**决策**
+只把「读得多、算得重」的阶段（WCSPH force）作为优化重点；PCISPH force 的同类改动保留但标注为「与噪声地板同级」，不作为收益论据。
+
+**原因（一个必须一起记的方法论）**
+该轮未改动的 `pcisph_init` / `pcisph_density` / `density` 也读作 1.03~1.04，「即本会话整体比基线快约 2~3%，总分越带有一部分来自该偏移而非代码收益」——测量者主动标注了归因污染。**收益数字必须配一份「未改动阶段」的对照读数**，否则无法区分代码收益与环境漂移。
 
 **引证**
 - 提交 `2d16e42`（2026-10-02，WCSPH force 优化与实测数字）
@@ -1055,16 +1016,26 @@ PCISPH 那轮的收益只有 WCSPH 的 1/3.7 与 1/9.3，原因是「PCISPH forc
 
 ### 10.2 计时：两个坑
 
-**坑一：非阻塞 CUDA 事件只有两个槽位**
-CUDA/PCISPH 在矩阵里耗时明显高于预期，但不是算不动——是**事件结果还没读出就被下一轮覆盖**，程序一直等不到「有效样本」。这和 OpenGL 侧刚修好的「查询槽覆盖」是同一类问题。
-修法：**只在离线 benchmark 开启阻塞读取**，普通编辑器仍保持异步，不牺牲交互帧率。
+**现象（坑一）**
+CUDA/PCISPH 在矩阵里耗时明显高于预期，但不是算不动——程序一直等不到「有效样本」。
 
-**坑二：回读的密度均值为 0**
-计时修好之后暴露出更严重的问题：CUDA/PCISPH 的密度结果**没有写回粒子公共字段**，CSV 显示密度均值为 0——这会让论文里的正确性对比完全失真。
-修法：把 CUDA PCISPH 的最终预测密度同步回统一粒子结构。回归后密度均值从错误的 0 恢复到约 941。
+**根因（坑一）**
+非阻塞 CUDA 事件只有两个槽位；在较长的 PCISPH 帧里，结果还没读出就被下一轮覆盖。这和 OpenGL 侧刚修好的「查询槽覆盖」是同一类问题。
 
-**统一口径的规则**
-OpenGL 只在查询真正返回新结果时发布样本，CUDA 也只在事件完成后发布；CUDA 内核时间用非阻塞事件，**`Map/Unmap` 的主机 API 开销单列**，不混进 `Compute_ms`。
+**决策（坑一）**
+**只在离线 benchmark 开启阻塞读取**，普通编辑器仍保持异步，不牺牲交互帧率。
+
+**现象（坑二）**
+计时修好之后暴露出更严重的问题：CUDA/PCISPH 的密度结果读出来均值恒为 0。
+
+**根因（坑二）**
+密度**没有写回粒子公共字段**，回读拿到的是未初始化数据——这会让论文里的正确性对比完全失真（而且不会报错）。
+
+**决策（坑二）**
+把 CUDA PCISPH 的最终预测密度同步回统一粒子结构；回归后密度均值从错误的 0 恢复到约 941。
+
+**原因（统一口径的规则）**
+OpenGL 只在查询真正返回新结果时发布样本，CUDA 也只在事件完成后发布；CUDA 内核时间用非阻塞事件，**`Map/Unmap` 的主机 API 开销单列**，不混进 `Compute_ms`。两条坑的共同教训是：**计时器本身也会撒谎**，所以「样本有效性」必须由生产侧（而不是消费侧）保证。
 
 **引证**
 - `codex/019f791d/0294`（2026-07-19，「非阻塞 CUDA 事件只有两个槽位；在较长的 PCISPH 帧里，结果还没读出就被下一轮覆盖」）
@@ -1079,13 +1050,19 @@ OpenGL 只在查询真正返回新结果时发布样本，CUDA 也只在事件�
 
 ### 10.3 正确性验证：固定 120 步 + 越界门禁
 
+**现象**
+早期门禁只查 NaN/Inf，于是出现「耗时很快但粒子已经飞出边界盒」的组被当成有效成绩；同时三条后端的查询延迟不同，导致「同一组数据其实是在不同模拟步数上比较密度」。
+
+**根因**
+① 数值发散常常**先表现为越界而不是 NaN**，只查 NaN 会漏；② 性能采样与正确性验证混在同一条时间轴上，各后端查询延迟差异直接变成了比较误差。
+
 **决策**
-- 正确性流程被单独固定为 **120 个模拟步**：性能采样结束后先同步并重新上传初态，再逐帧执行验证，最后同步回读。这样不会因为 OpenGL/CUDA/Vulkan 查询延迟不同，而在不同模拟步数上比较密度和状态。
+- 正确性流程单独固定为 **120 个模拟步**：性能采样结束后先同步并重新上传初态，再逐帧执行验证，最后同步回读。
 - 初态必须**确定性**：新增 `FluidBenchmarkData`，按固定参数生成可复现的粒子位置/速度，基准模式下直接装载，消除逐帧发射和随机扰动的影响。
 - 门禁三层：NaN/Inf → 越界粒子数非零即无效 → 密度相对容差（先用「同一构建多次运行」标定）。
 
 **原因**
-`06f832b` 的教训是：只查 NaN 不够，数值发散常常先表现为「粒子跑到边界外但还不是 NaN」，这种组会带着一个「看起来很快」的耗时进入统计。加越界门禁后，`run_matrix.ps1` 会对单组结果立即报错，`summarize.py` 在汇总时二次过滤，「确保旧结果或手工拷贝数据无法绕过校验」。
+`06f832b` 的教训是：让「看起来很快」的坏组进入统计，比让程序崩掉更危险——因为它会静默污染结论。加越界门禁后，`run_matrix.ps1` 对单组结果立即报错，`summarize.py` 在汇总时二次过滤，「确保旧结果或手工拷贝数据无法绕过校验」。
 
 **引证**
 - `codex/019f791d/0195`（2026-07-19，120 步正确性流程的设计原话）
@@ -1098,14 +1075,14 @@ OpenGL 只在查询真正返回新结果时发布样本，CUDA 也只在事件�
 
 ### 10.4 最终结论与后续数据版本
 
-**正式矩阵（2026-07-19，`results_v2` 之前那一版）**
-30 组「后端 × 求解器 × 粒子规模」、每组 5 次独立运行、150 000 条有效计时样本、30/30 通过正确性与边界检查。CUDA 相对 OpenGL 的 Compute 加速比：**WCSPH `1.326×–1.848×`、PCISPH `1.33×–1.76×`**。
+**现象**
+2026-07-19 跑完 30 组「后端 × 求解器 × 粒子规模」（每组 5 次独立运行、150 000 条有效计时样本、30/30 通过正确性与边界检查），CUDA 相对 OpenGL 的 Compute 加速比为 **WCSPH `1.326×–1.848×`、PCISPH `1.33×–1.76×`**。
 
-**但数字会被后续修复改写**
-`docs/thesis/review-response-checklist.md` 里的 `results_v2` 表已经给出了不同的一组：WCSPH `1.14×–2.09×`、PCISPH `1.23×–1.44×`；仓库里最新的 `results_v3/run_20260831_110725/summary.csv` 又是另一组（CUDA PCISPH `1.27×–1.45×`、WCSPH `0.98×–1.69×`）。变动来源是后续几轮修复：Vulkan host-visible → device-local、`cellSize` 2h→h、互操作合并、`24debb1` / `2f71e02` / `bebf849` / `c331b27` 这批语义对齐，以及 `2d16e42` / `90317ed` 的 kernel 优化。
+**根因（为什么后来的数字又变了）**
+后续几轮修复改写了数值与耗时：Vulkan host-visible → device-local、`cellSize` 2h→h、互操作合并、`24debb1` / `2f71e02` / `bebf849` / `c331b27` 这批语义对齐，以及 `2d16e42` / `90317ed` 的 kernel 优化。于是同一仓库里现在有三组互不相同的数字：本文引的 2026-07-19 版、`docs/thesis/review-response-checklist.md` 的 `results_v2` 表（WCSPH `1.14×–2.09×`、PCISPH `1.23×–1.44×`）、以及最新的 `results_v3/run_20260831_110725/summary.csv`（CUDA PCISPH `1.27×–1.45×`、WCSPH `0.98×–1.69×`）。
 
 **决策**
-文档与论文一律标注**数据版本与构建 commit**，不混合不同版本的数字。`results_v2` / `results_v3` / `results_ablation_*` 各自独立存在、不互相覆盖。
+文档与论文一律标注**数据版本与构建 commit**，不混合不同版本的数字；`results_v2` / `results_v3` / `results_ablation_*` 各自独立存在、不互相覆盖。
 
 **原因**
 这是「性能结论必须可复现」的硬要求。同一份论文里混用两版数据，会出现「同一张表里 CUDA 在不同规模上的加速比趋势互相矛盾」这种无法解释的现象。
@@ -1123,7 +1100,21 @@ OpenGL 只在查询真正返回新结果时发布样本，CUDA 也只在事件�
 
 按「是否仍然存在」分三类。**代码为准**：以下判定均对当前 `main` 的 `Engine/Platform/CUDA/` 与 `assets/shaders/sph_*.glsl` 复核过。
 
+> **本节性质说明**：11.1 是**已关闭项**（列出仅为纠正历史文档里「仍开放」的过时记述）；11.2 与 11.3 是**至今仍未解决**的项，逐条给出当前处置与未关闭原因。
+
 ### 11.1 已修复（但历史文档里仍写着未修）
+
+**现象**
+`.claude` 项目记忆与论文清单里有多条「仍开放」记录，实际代码已经修掉。
+
+**根因**
+项目记忆是逐条手工更新的（2026-07-18 记录、07-21 更新），后续 08-22 的修复批次没有回写，于是状态滞后一个月。
+
+**决策**
+以代码为准逐条复核，把结论列成下表；不删历史记录，保留演进。
+
+**原因**
+「记忆会过期」比「没有记忆」更危险——过期的 P0 会让人花时间去修一个不存在的问题，或反过来误判当前实现的可靠性。
 
 | 项 | 历史记录 | 当前状态 |
 |---|---|---|
@@ -1133,34 +1124,61 @@ OpenGL 只在查询真正返回新结果时发布样本，CUDA 也只在事件�
 | CUDA 单 workgroup 扫描超限静默截断 | 未记录 | **已修**：`5d66370`（2026-08-22），GL 断言 + CUDA 中毒回退 |
 | CUDA spiky 前提注释错误 | 未记录 | **已修**：`aaadb21`（2026-10-02），守卫改为 `(G-2)·cs >= h` |
 
-### 11.2 仍然开着
+**引证**
+- `.claude` 项目记忆 `sph-known-issues.md`（2026-07-18 记录、07-21 更新，P0 #1「仍开放」）
+- 提交 `24debb1` / `94f6091` / `c801216` / `5d66370` / `aaadb21`（对应上表各行）
+- 代码事实：`CudaSPHPipeline.cu:803-808`（WCSPH 边界力已移出密度除法）
 
-**（a）中毒单向不可恢复**：`CudaPoisonState` 是单例 sticky 标志，生产代码没有重置入口（只有 `Internal_ResetPoisonForTests()`）。一次驱动不兼容（如 PTX toolchain 不匹配）会让整个会话期间的 CUDA 路径永久失效，即使驱动已更新。**当前处置：接受为已知代价**，README 写明「更新驱动后可恢复」——但「恢复」指的是重启进程。
+### 11.2 至今仍未解决（代码层面仍是开放状态）
 
-**（b）A/B 框架仍在**：`ParticleSystemGPU` 的 `ENGINE_PARTICLE_AB_FORCE_GL` + UI 开关 + `ABConfigSource` 来源追踪 + 奇偶帧自动交替仍在代码里（`ResolveParticleABConfigSnapshot` / `TickAutoAlternate` 等）。2026-03-31 的批评（「应该直接确定正确实现而不是让用户选择」）**没有采纳**，它现在的定位是「现场演示工具」，但代码上没有与 benchmark 路径隔离。
+**现象**
+以下六项在当前 `main` 上都能直接观察到，且都没有修复提交。
 
-**（c）PCISPH 迭代复用初始网格**：`c801216` 刻意把三端统一为 `usePredictedPos = 0`。当实际位移 > `smoothingRadius` 时 cell 查找会漏邻居，密度误差累积。小 `dt` 安全，大 `dt`/高速场景精度下降——**为可比性牺牲精度**的有意选择。
+**根因 / 现状（逐条）**
 
-**（d）死亡粒子污染 SPH 邻域搜索（流体路径）**：`FluidSystemGPU` 无 compact pass，SPH 始终 dispatch `m_ParticleCount` 个线程。当 `ParticleLifetime > 0` 且 `EmitRate > 0` 时，死亡粒子（位置在发射器原点）参与所有邻域搜索、贡献虚假密度。默认配置（`ParticleLifetime = 0`）下不触发。粒子路径已由 `2f71e02` 的存活列表间接索引修掉，**流体路径未修**。
+- **（a）中毒单向不可恢复**：`CudaPoisonState` 是单例 sticky 标志，生产代码没有重置入口（只有 `Internal_ResetPoisonForTests()`）。一次驱动不兼容（如 PTX toolchain 不匹配）会让整个会话期间的 CUDA 路径永久失效，即使驱动已更新。**当前处置：接受为已知代价**，README 写明「更新驱动后可恢复」——但「恢复」指的是重启进程。
+- **（b）A/B 框架仍在**：`ParticleSystemGPU` 的 `ENGINE_PARTICLE_AB_FORCE_GL` + UI 开关 + `ABConfigSource` 来源追踪 + 奇偶帧自动交替仍在代码里（`ResolveParticleABConfigSnapshot` / `TickAutoAlternate`）。2026-03-31 的批评（「应该直接确定正确实现而不是让用户选择」）**没有采纳**，它现在的定位是「现场演示工具」，但代码上没有与 benchmark 路径隔离。
+- **（c）PCISPH 迭代复用初始网格**：`c801216` 刻意统一为 `usePredictedPos = 0`。位移 > `smoothingRadius` 时 cell 查找会漏邻居、密度误差累积；小 `dt` 安全，大 `dt`/高速场景精度下降——**为可比性牺牲精度**的有意选择。
+- **（d）死亡粒子污染 SPH 邻域搜索（流体路径）**：`FluidSystemGPU` 无 compact pass，SPH 始终 dispatch `m_ParticleCount` 个线程。`ParticleLifetime > 0` 且 `EmitRate > 0` 时，死亡粒子（位置在发射器原点）参与所有邻域搜索、贡献虚假密度。默认配置（`ParticleLifetime = 0`）下不触发。粒子路径已由 `2f71e02` 修掉，**流体路径未修**。
+- **（e）环形哈希假邻居**：见 8.3。当前 `G=64`、`cellSize=h=0.1` → 覆盖 `±3.2m`，实验盒 `±2m` 安全；场景放大后需防御性 clamp 或域偏移。
+- **（f）CUDA-GL interop 的隐式 barrier 未量化**：`cudaGraphicsMapResources` / `UnmapResources` 会向驱动提交隐式 pipeline barrier，可能在后续 GL 命令流里表现为渲染管线停顿。互操作耗时是**CPU 墙钟**包裹这两个调用的时长，**不包含** GPU 侧停顿。要彻底量化需 Nsight Systems 对照抓取。
+- **（g）CI 没有 CUDA 构建**：`.github/workflows/build.yml` 里没有 CUDA job（只有 `default` / `vs2022-vulkan` / `linux-default` / `linux-sanitize`）。历史上曾有过 `linux-cuda`，现已不在矩阵里。后果：`Engine/Platform/CUDA/` 在 CI 中**从不编译**，只在本地 `vs2022-cuda` / `vs2022-benchmark` 下验证。2026-07-18 讨论过「A（windows-cuda 矩阵，CI +8–10min）还是 B（只做头文件静态检查）」，倾向「先 B 后 A」，**未落地**。
+- **（h）`sph_kernels.cu` / `sph_math.cuh` / `sph_types.cuh` 是孤立的死代码**：由 `b211375`（2026-09-02，标注实验性）引入并被 git 跟踪，但**不在 `Engine/CMakeLists.txt` 的 CUDA 源文件列表里**（列表只含 `CudaGLInteropContext.cpp` / `CudaParticlePipeline.cu` / `CudaSPHPipeline.cu` / `CudaTimingHelper.cu`）。后果：从不参与编译，因此**任何错误都不会暴露**；且重复定义了 `poly6` / `spikyGrad` / `viscLaplacian` / `C_spline` / `hashCell` / `sampleMeshSDF`（与 `CudaSPHPipeline.cu` 内的 `Poly6` / `SpikyGrad` / `ViscLaplacian` / `CSpline` 同数学、不同形态），是「第五份 SPH 实现」；`assets/shaders/` 下还有一份同名未跟踪副本。**处置建议（未执行）**：要么接进 CMake 作为唯一实现并删掉 `CudaSPHPipeline.cu` 里的重复定义，要么整体删除。当前是「最差的中间态」——占空间、制造「有 N 份 SPH 实现」的错觉，又拿不到编译期保障（推测：这是 HLSL/Compute 实验方向的中间产物）。
 
-**（e）环形哈希假邻居**：见 8.3。当前 `G=64`、`cellSize=h=0.1` → 覆盖 `±3.2m`，实验盒 `±2m` 安全；场景放大后需防御性 clamp 或域偏移。
+**决策**
+全部**不修**，登记为已知限制；其中（d）（g）（h）三项被标为「建议优先处理」——它们既影响正确性（d）、也影响回归能力（g）、也会误导后来者（h）。
 
-**（f）CUDA-GL interop 的隐式 barrier 未量化**：`cudaGraphicsMapResources` / `UnmapResources` 会向驱动提交隐式 pipeline barrier，可能在后续 GL 命令流里表现为渲染管线停顿。互操作耗时是**CPU 墙钟**包裹这两个调用的时长，**不包含** GPU 侧停顿。要彻底量化需 Nsight Systems 对照抓取，列为未来工作。
+**原因**
+这六项都不影响「默认 OpenGL 路径 + 可选 CUDA 加速」这一交付形态的可用性；在毕设时间窗内，把它们写清楚比修掉更有价值。
 
-**（g）CI 没有 CUDA 构建**：`.github/workflows/build.yml` 里没有 CUDA job（只有 `default` / `vs2022-vulkan` / `linux-default` / `linux-sanitize`）。历史上有过 `linux-cuda`（2026-03-15 那轮加的），现已不在矩阵里。后果：`Engine/Platform/CUDA/` 的代码在 CI 中**从不编译**，只在本地 `vs2022-cuda` / `vs2022-benchmark` 下验证。2026-07-18 讨论过「A（windows-cuda 矩阵，CI +8–10min）还是 B（只做头文件静态检查）」，倾向「先 B 后 A」。
+**引证**
+- 代码事实：`CudaPoisonState.h` 的 `Internal_ResetPoisonForTests()` 注释、`ParticleSystemGPU.cpp` 的 AB 配置、`FluidSystemGPU.cpp` 的 SPH dispatch、`Engine/CMakeLists.txt` 的 CUDA 源文件列表
+- `.github/workflows/build.yml`（无 CUDA job）
+- 提交 `b211375`（2026-09-02，引入 `sph_kernels.cu` 等三个文件）
+- `claude-code/ses_2bbf/0000`（2026-03-31，「中毒机制是掩盖错误的遮羞布」的批评）
+- `codex/019f791d/0087`（2026-07-19，benchmark 场景禁止静默回退）
 
-**（h）`sph_kernels.cu` / `sph_math.cuh` / `sph_types.cuh` 是孤立的死代码**
-这三个文件（`Engine/Platform/CUDA/` 下）由 `b211375`（2026-09-02，「添加 PCISPH 计算着色器及支持类型」，标注实验性）引入并被 git 跟踪，但**不在 `Engine/CMakeLists.txt` 的 CUDA 源文件列表里**（列表只含 `CudaGLInteropContext.cpp` / `CudaParticlePipeline.cu` / `CudaSPHPipeline.cu` / `CudaTimingHelper.cu`）。后果：从不参与编译，因此**任何错误都不会暴露**；且它们重复定义了 `poly6` / `spikyGrad` / `viscLaplacian` / `C_spline` / `hashCell` / `sampleMeshSDF`（与 `CudaSPHPipeline.cu` 内的 `Poly6` / `SpikyGrad` / `ViscLaplacian` / `CSpline` 同数学、不同形态），是「第五份 SPH 实现」；`assets/shaders/` 下还有一份同名未跟踪副本。
+### 11.3 表述层面至今仍未收口
 
-**处置建议（未执行）**：要么接进 CMake 作为唯一实现并删掉 `CudaSPHPipeline.cu` 里的重复定义，要么整体删除。当前是「最差的中间态」——占空间、制造「有 N 份 SPH 实现」的错觉，又拿不到编译期保障（推测：这是 HLSL/Compute 实验方向的中间产物，因担心破坏既有 CUDA 路径而未接入）。
+**现象**
+论文稿里有两处表述与代码/数据不符，另有一处历史数据的可信度存疑；三处都还没改。
 
-### 11.3 表述层面待收口
+**根因**
+① 论文章节成稿早于实现细节核对；② 消融实验的结论正确，但支撑证据选错了量；③ 架构参数是 2026-10-30 才补上的，之前的性能数据全部在无指定架构下产生。
 
-**（a）论文「`__shared__` 优化」失实**：见 5.3。`Engine/Platform/CUDA/*.cu` 中唯一一处 `__shared__` 在 `CudaSPHPipeline.cu:423`（Blelloch 消融路径的 `ScanLocalKernel`），不属于 SPH 主管线。
+**决策（逐条待办）**
+- **（a）论文「`__shared__` 优化」失实**：见 5.3。`Engine/Platform/CUDA/*.cu` 中唯一一处 `__shared__` 在 `CudaSPHPipeline.cu:423`（Blelloch 消融路径的 `ScanLocalKernel`），不属于 SPH 主管线；应删改为「未引入额外 CUDA-specific 内存优化」。
+- **（b）论文「消融输出逐位一致」的证据用错**：见 8.5。应改成「密度统计量在容差内一致」（WCSPH 相对差 2e-5、PCISPH 3e-9），不能用 `StateHash`。
+- **（c）CUDA 架构相关的历史数据可信度**：`8180b7d` 之前的所有 CUDA 性能数据都是按 sm_75 生成的（本机 Ampere CC 8.6），可能混有 JIT 开销。**不同架构的耗时数据不得混在同一组基准里**；旧构建目录若缓存了其他架构，需重新配置后再测量。`results_v3` 的 `run_20260831` 早于 `b2c76ba`（2026-10-30），因此（推测）仍是 sm_75 产物——语料中未确认，引用时需自行核对 `summary.csv` 的 `Device` 列与构建时间。
 
-**（b）论文「消融输出逐位一致」的证据用错**：见 8.5。应改成「密度统计量在容差内一致」（WCSPH 相对差 2e-5、PCISPH 3e-9），不能用 `StateHash`。
+**原因**
+这三条都是「结论方向对、表述或证据不对」，属于答辩时最容易被追问的类型；改法都很小（一句话或一个列引用），但改晚了会连带动图表与正文数字。
 
-**（c）CUDA 架构相关的历史数据可信度**：`8180b7d` 之前的所有 CUDA 性能数据都是按 sm_75 生成的（本机 Ampere CC 8.6），可能混有 JIT 开销。**不同架构的耗时数据不得混在同一组基准里**；旧构建目录若缓存了其他架构，需重新配置后再测量。`results_v3` 的 `run_20260831` 早于 `b2c76ba`（2026-10-30），因此（推测）仍是 sm_75 产物——语料中未确认，引用时需自行核对 `summary.csv` 的 `Device` 列与构建时间。
+**引证**
+- 代码事实：`CudaSPHPipeline.cu:423` 的 `__shared__ uint32_t temp[kScanBlockSize]`
+- 数据事实：`results_ablation_cub/summary.csv` 与 `results_ablation_blelloch/summary.csv` 的 `StateHash` 列
+- 提交 `8180b7d`（2026-10-27，README 标注 sm_75 问题）与 `b2c76ba`（2026-10-30，两个 preset 显式固定 `CMAKE_CUDA_ARCHITECTURES=86`）
+- `codex/019f79e6/0060`（2026-07-19，「论文正文应以 `scripted/generated` 里的矢量 PDF 为主」，即实现与论文必须对账）
 
 ---
 
