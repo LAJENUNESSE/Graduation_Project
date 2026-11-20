@@ -67,8 +67,7 @@
 **原因**
 `Engine` 是静态库、被 `Editor` / `Sandbox` 链接，说明「在现有主干上插一层」比「再造一套平级后端」贴合现状得多；而且第一阶段的成功标准被压得很窄——只替换 `ParticleSystemGPU` 的 emit / simulate / render-args 三段 compute，保留现有 OpenGL compute fallback、GL 异步回读、direct draw fallback 与 VMware 兼容逻辑，暂不碰 `FluidSystemGPU`、SPH/PCISPH、`FluidRenderer`、`SkyboxSystem`、草地、后处理。
 
-**原因（续：编译期/运行期开关必须分开）**
-审查时补了三条实施约束，其中最关键的一条是：**构建能力开关**（`ENGINE_ENABLE_CUDA`，决定这套代码编不编进来）与**运行期开关**（本机是否满足 GL/CUDA 互操作、设备是否匹配、是否允许 fallback）必须是两个独立的东西。这两者混在一起，就会出现「编译期开着、运行期不满足、程序行为不明」的灰区。
+审查时另补了三条实施约束，最关键的一条：**构建能力开关**（`ENGINE_ENABLE_CUDA`，决定这套代码编不编进来）与**运行期开关**（本机是否满足 GL/CUDA 互操作、设备是否匹配、是否允许 fallback）必须是两个独立的东西。混在一起就会出现「编译期开着、运行期不满足、程序行为不明」的灰区。
 
 **引证**
 - `codex/019cd78f/0072`（2026-03-10，「前提校正」：平级 backend 不可行，只能是 OpenGL 主干 + CUDA compute sidecar）
@@ -541,22 +540,22 @@ __device__ static float CSpline(float r, float h)
 ### 5.2 系数是 CPU 预计算的，所以「公式在哪」有三个答案
 
 **现象**
-同一个 Poly6 系数在仓库里有三处定义形态：GLSL 的 `uniform`、CUDA 的函数参数、以及 CPU 侧 `SPHKernelMath::Compute()` 的公式。论文里还把它写成第四种样子。
+同一个 Poly6 系数在仓库里有三种定义形态：GLSL 的 `uniform`、CUDA 的函数参数、CPU 侧 `SPHKernelMath::Compute()` 的公式。论文里还把它写成第四种样子。
 
-**根因（这条是真正的坑）**
-系数（`315/(64π h⁹)`、`-45/(π h⁶)`）依赖 `h`，而 `h` 是运行时可调的组件参数。为避免每个粒子每帧重算幂运算，系数在 CPU 侧预先算好、再作为 uniform / 参数下发。于是「公式」在代码里只剩**一处真源**（`SPHKernelMath::Compute`），shader 与 kernel 里只有「用」。
+**根因**
+系数（`315/(64π h⁹)`、`-45/(π h⁶)`）依赖 `h`，而 `h` 是运行时可调的组件参数。为避免每粒子每帧重算幂运算，系数在 CPU 侧预先算好、再作为 uniform / 参数下发。于是「公式」在代码里只剩**一处真源**（`SPHKernelMath::Compute`），shader 与 kernel 里只有「用」。
 
 **决策**
 2026-03-18 把 `SPHKernelMath.h` 从 `SPHCommon.cpp` 提取成 header-only，配 6 个测试用例覆盖系数公式 / 幂一致性 / 小半径稳定性。
 
 **原因 + 一个被记录下来的笔误**
-写论文公式图时暴露出真源与实现的不一致：`sph_force.glsl` 里粘性核拉普拉斯实际写的是 `-u_SpikyCoeff * (h - dist)`；若 `u_SpikyCoeff = -45/(π h⁶)`，则结果为正值。**论文当时写的是负系数，同时又声称该量「恒为非负」——自相矛盾。** 处理方式是「脚本绘图前必须先核对论文公式与实际实现」，并要求统一表述。
+写论文公式图时暴露出真源与实现的不一致：`sph_force.glsl` 里粘性核拉普拉斯写的是 `-u_SpikyCoeff * (h - dist)`；若 `u_SpikyCoeff = -45/(π h⁶)`，则结果为正值。**论文当时写的是负系数，同时又声称该量「恒为非负」——自相矛盾。** 处理方式是「脚本绘图前必须先核对论文公式与实际实现」，并要求统一表述。
 
 **引证**
 - `codex/019f79e6/0025`（2026-07-19，「这里尤其要确保『论文公式—GLSL 实现—CUDA 实现』三者一致」）
 - `codex/019f79e6/0028`（2026-07-19，指出 `-u_SpikyCoeff * (h - dist)` 与论文「负系数 + 恒为非负」的矛盾）
 - 提交 `da12331`（2026-03-18，`SPHKernelMath.h` 提取 + `TestSPHKernel` 6 用例）
-- 代码事实：`Engine/src/Renderer/SPHKernelMath.h` 的 `poly6Coeff = 315/(64π h⁹)`、`spikyCoeff = -45/(π h⁶)`；`assets/shaders/sph_density.glsl:80-81` 注释同值
+- 代码事实：`SPHKernelMath.h` 的 `poly6Coeff = 315/(64π h⁹)`、`spikyCoeff = -45/(π h⁶)`；`sph_density.glsl:80-81` 注释同值
 
 ---
 
@@ -566,17 +565,17 @@ __device__ static float CSpline(float r, float h)
 论文第四章曾写：「仅在内存访问模式上做了 CUDA-specific 优化（如使用 `__shared__` 缓存 cell 索引以减少全局内存访问）」。审查结论是：**对 `Engine/Platform/CUDA/*.cu` 全量 grep 无任何 `__shared__`。**
 
 **根因**
-CUDA sidecar 的设计前提就是「1:1 移植对应的 GLSL Compute Shader，采用相同线程映射与核函数数学」——为了让三后端性能差异**可归因于 API 与运行时本身**，刻意没有引入 CUDA 专属的内存优化。这条设计意图被误写成了「做了优化」。
+CUDA sidecar 的设计前提就是「1:1 移植对应 GLSL Compute Shader，采用相同线程映射与核函数数学」——为让三后端性能差异**可归因于 API 与运行时本身**，刻意没有引入 CUDA 专属内存优化。这条设计意图被误写成了「做了优化」。
 
 **决策**
-删改论文表述，改为「未引入额外的 CUDA-specific 内存优化，以保证三后端行为严格一致」。同时明确区分一个容易混谈的点：**Blelloch 消融 kernel 确实用了 `__shared__`，但那不是 SPH 主管线的一部分**，不能拿来当「主管线做了 shared 优化」的证据。
+删改论文表述为「未引入额外的 CUDA-specific 内存优化，以保证三后端行为严格一致」；并明确区分一个易混谈的点：**Blelloch 消融 kernel 确实用了 `__shared__`，但那不是 SPH 主管线的一部分**，不能拿来当「主管线做了 shared 优化」的证据。
 
 **原因**
 这是答辩风险点：一旦被追问「shared 缓存命中率数据」，将无法回答。它也反过来验证了 sidecar 的一个隐性收益——**「没做优化」本身是可辩护的设计决策**（控制变量），前提是文档如实写。
 
 **引证**
 - `codex/019d1a09/0701`（2026-03-23，把「哪些是数学等价，哪些只是工程实现差异」写清楚）
-- 代码事实：`Engine/Platform/CUDA/CudaSPHPipeline.cu:423` 是全目录唯一一处 `__shared__`，位于 `ScanLocalKernel`（Blelloch 消融路径）
+- 代码事实：`CudaSPHPipeline.cu:423` 是全目录唯一一处 `__shared__`，位于 `ScanLocalKernel`（Blelloch 消融路径）
 
 ---
 
@@ -592,7 +591,7 @@ Akinci 模型需要**表面法线** `n_i = h·Σ (m_j/ρ_j)·∇W_spiky`，而�
 把表面法线计算**合并进密度 pass**（同一循环内累加 Spiky 梯度），结果写入新 SSBO（binding 8，vec4/particle）；然后在 force / init 里读它算曲率修正项 `f_curvature = -γ·m_j·(n_i - n_j)`。CUDA 路径同步：`DensityKernel` 写法线，`ForceKernel` / `PCISPHInitKernel` 读取。
 
 **原因**
-纯收益取舍：省一次 dispatch 与一次全邻域遍历，代价是多一个 SSBO。审稿环节还专门验证了这个核的数学性质，并记录了一个**已知不连续点**：`C_spline` 在 `q = 0.5` 处左极限 = `coeff × 0.015625`、右极限 = 0，是 Akinci 2013 原始公式的已知设计；由于力使用的是梯度（不涉及这个分支判断），模拟中不影响物理正确性，并有专门用例 `CSpline_KnownDiscontinuityAtHalf` 钉住。
+纯收益取舍：省一次 dispatch 与一次全邻域遍历，代价是多一个 SSBO。审稿环节还验证了这个核的数学性质，并记录了一个**已知不连续点**：`C_spline` 在 `q = 0.5` 处左极限 = `coeff × 0.015625`、右极限 = 0，是 Akinci 2013 原始公式的已知设计；由于力使用的是梯度（不涉及这个分支判断），模拟中不影响物理正确性，并有专门用例 `CSpline_KnownDiscontinuityAtHalf` 钉住。
 
 **引证**
 - 提交 `6cf61fb`（2026-03-21，`Akinci 2013 表面张力曲率修正项（WCSPH+PCISPH, GLSL+CUDA）`）
@@ -837,15 +836,13 @@ CUDA 侧把网格构建拆成阶段级入口（提交 `04355ed`）：`SPHGridCle
 27 邻域 stencil 在 `cellSize = 2h` 时，扫描体积是 `(6h)³ = 216h³`，而实际搜索半径只有 `h`。
 
 **根因**
-`2h` 是一个保守取值（保证 27 格一定覆盖半径 `h`），但代价是**每格都远大于核半径**，多数扫描到的格子里根本没有候选粒子。
+`2h` 是保守取值（保证 27 格一定覆盖半径 `h`），但代价是**每格都远大于核半径**，多数扫描到的格子里根本没有候选粒子。
 
 **决策**
 提交 `7c6c746`：`cellSize` 从 `2h` 收紧为 `h`，**三后端（GL/CUDA/Vulkan）同步修改**以保持对比公平。
 
 **原因（为什么 `h` 仍然安全，代价是什么）**
-- 安全性：27-cell stencil 在 `cellSize = h` 下仍完整覆盖搜索半径 `h`（轴向邻居偏移 ≤ `h = cellSize`），密度/力计算的距离过滤不变，物理结果与 `2h` 版本一致。
-- 收益：扫描体积从 `216h³` 收紧到 `27h³`，**消除约 8 倍无效遍历**。
-- 代价（明确的副作用）：网格世界覆盖从 `±12.8m` 缩至 `±3.2m`。当前实验边界盒 `±2m` 仍在界内，但**余量显著收窄**——这条必须与 `cellSize` 修改联动描述，否则论文里的数字对不上。
+安全性：27-cell stencil 在 `cellSize = h` 下仍完整覆盖搜索半径 `h`（轴向邻居偏移 ≤ `h = cellSize`），距离过滤不变，物理结果与 `2h` 版本一致。收益：扫描体积 `216h³ → 27h³`，**消除约 8 倍无效遍历**。代价：网格世界覆盖从 `±12.8m` 缩至 `±3.2m`——当前实验边界盒 `±2m` 仍在界内，但**余量显著收窄**，这条必须与 `cellSize` 修改联动描述，否则论文里的数字对不上。
 
 **引证**
 - 提交 `7c6c746`（2026-08-22，`perf(sph): 空间网格 cellSize 从 2h 收紧为 h，消除 27 邻域冗余扫描`）
@@ -859,28 +856,28 @@ CUDA 侧把网格构建拆成阶段级入口（提交 `04355ed`）：`SPHGridCle
 空间网格索引用模运算回绕（`((cell % G) + G) % G`），当粒子坐标超出 `±G·cellSize/2` 时，远端粒子会**映射回网格内部**产生假邻居。
 
 **根因**
-用取模实现环形哈希，用固定大小数组覆盖无限空间——超出范围就发生别名。
+用取模实现环形哈希、用固定大小数组覆盖无限空间——超出范围就发生别名。
 
 **决策**
-不改实现（改起来要引入域偏移或防御性 clamp，成本不小），改为**在论文局限性里如实声明**，并给出当前配置的余量计算：`cellSize = h = 0.1`、`G = 64` 时约 `±3.2m`，实验边界盒 `[-2,2]³` 远小于该阈值，不会触发；但场景尺度放大后需增加防御性 clamp 或域偏移。
+不改实现（改起来要引入域偏移或防御性 clamp，成本不小），改为**在论文局限性里如实声明**并给出余量：`cellSize = h = 0.1`、`G = 64` 时约 `±3.2m`，实验边界盒 `[-2,2]³` 远小于该阈值，不会触发；场景尺度放大后需增加防御性 clamp 或域偏移。
 
 **原因 + 一个更严的守恒条件**
-同一次优化里还引入了一个**与环形哈希直接相关的前置条件**。WCSPH force 阶段做「逐格 AABB-球 相交剔除」时，第一版注释写的前提是「粒子云在任一轴向上的跨度小于 `gridSize` 个 cell」——这条**不存在**。正确性约束与粒子分布无关，是纯网格几何条件：
+WCSPH force 阶段做「逐格 AABB-球 相交剔除」时，第一版注释写的前提是「粒子云在任一轴向上的跨度小于 `gridSize` 个 cell」——这条**不存在**。正确性约束与粒子分布无关，是纯网格几何条件：
 
 ```
 (gridSize - 2) * cell_size >= h
 ```
 
-推导：设某轴偏移 `d ∈ {-1,0,1}`，剔除按**几何格** `g+d` 的盒子判定，但该哈希桶里除 `g+d` 的粒子外还混有 `g+d±G`、`g+d±2G`… 的混叠粒子；这些粒子在该轴上的距离必然至少是 `(G-2)·cs`。于是只要该条件成立，混叠粒子的 `r2 >= h2`，贡献恒为 0，跳过是精确的。本仓库 `G=64`、`cell_size = h` → `(G-2)·cs = 6.2h`，**余量 6.2 倍**。守卫也从 `gridSize >= 3` 改成显式表达该不变量（保留 `gridSize >= 3` 是因为 `gridSize` 是 `uint32_t`，`G-2` 下溢会变成巨大正数把条件误判为成立）。
+推导：设某轴偏移 `d ∈ {-1,0,1}`，剔除按**几何格** `g+d` 的盒子判定，但该哈希桶里除 `g+d` 的粒子外还混有 `g+d±G`、`g+d±2G`… 的混叠粒子；这些粒子在该轴上的距离必然至少是 `(G-2)·cs`。于是只要该条件成立，混叠粒子的 `r2 >= h2`、贡献恒为 0，跳过是精确的。本仓库 `G=64`、`cell_size = h` → `(G-2)·cs = 6.2h`，**余量 6.2 倍**。守卫也从 `gridSize >= 3` 改成显式表达该不变量（保留 `gridSize >= 3` 是因为 `gridSize` 是 `uint32_t`，`G-2` 下溢会变成巨大正数把条件误判为成立）。
 
 **引证**
 - 提交 `2d16e42`（2026-10-02，逐格 AABB-球剔除，「`cell_size == h` 时平均只有 20.6/27 格相交」）
-- 提交 `aaadb21`（2026-10-02，`fix(cuda): 修正 AABB 剔除的前提注释，并把守卫改成真正的安全条件`，含 `(gridSize-2)*cell_size >= h` 的推导与 7 个配置的复刻核对）
+- 提交 `aaadb21`（2026-10-02，`fix(cuda): 修正 AABB 剔除的前提注释，并把守卫改成真正的安全条件`，含上述推导与 7 个配置的复刻核对）
 - 代码事实：`docs/thesis/review-response-checklist.md` 第 7 条（环形哈希假邻居的局限性声明）
 
 ---
 
-### 8.4 前缀和：CUB `DeviceScan` 与手写三 pass Blelloch
+### 8.4 前缀和：CUB `DeviceScan` 与手写三 pass Blelloch（含单 workgroup 上限）
 
 **现象（两条实现的真实差异）**
 
@@ -895,15 +892,17 @@ CUDA 侧把网格构建拆成阶段级入口（提交 `04355ed`）：`SPHGridCle
 CUDA 用了 CUB 这种「生态工具链自带的高性能实现」，而 GL 侧是手写算法。于是 CUDA 相对 OpenGL 的加速比里，有相当一部分来自**前缀和算法实现质量的差异**，而非 CUDA API 本身的执行效率——**混淆变量未剥离**。
 
 **决策（消融开关）**
-提交 `a021ad9`：新增 `ENGINE_CUDA_SCAN=blelloch`，把 `grid_prefix_sum.glsl` 的三 pass Blelloch **1:1 移植**为 CUDA kernel（256 线程 + `shared temp[512]`，`constexpr uint32_t kScanBlockSize = 512`），Grid Build 的 exclusive scan 可切换到它；默认仍 `cub`（零回归）。`d_blockSums` 辅助缓冲随 `SPHContext` 分配（`ceil(G³/512)`，`gridSize = 64` 时恰 512 个块和）。仓库里的 `benchmark/run_pipeline.ps1 -CudaScan blelloch -Name ablation_blelloch` 就是跑这组的入口。
+提交 `a021ad9`：新增 `ENGINE_CUDA_SCAN=blelloch`，把 `grid_prefix_sum.glsl` 的三 pass Blelloch **1:1 移植**为 CUDA kernel（256 线程 + `shared temp[512]`，`constexpr uint32_t kScanBlockSize = 512`），Grid Build 的 exclusive scan 可切换到它；默认仍 `cub`（零回归）。`d_blockSums` 辅助缓冲随 `SPHContext` 分配（`ceil(G³/512)`，`gridSize = 64` 时恰 512 个块和）。仓库里 `benchmark/run_pipeline.ps1 -CudaScan blelloch -Name ablation_blelloch` 就是这组的入口。
 
-**原因**
-这是唯一一个「主动引入一个更慢的实现」的提交，动机纯粹是为了**能说清楚加速比从哪来**。消融设计的关键约束是「除前缀和算法外其余全部相同」——所以 Blelloch 路径必须严格复刻 GLSL 的 block 尺寸与共享内存布局，而不是写一个「CUDA 风格更优的 Blelloch」。
+**原因 + 一个「恰好压线」的隐患**
+这是唯一一个「主动引入一个更慢的实现」的提交，动机纯粹是为了**能说清楚加速比从哪来**——所以 Blelloch 路径必须严格复刻 GLSL 的 block 尺寸与共享内存布局，而不是写一个「CUDA 风格更优的 Blelloch」。
+顺带暴露了单 workgroup 上限：`gridSize = 64` → `G³ = 262144` → `numBlocks = 512`，**恰好压线**。一旦网格调大（如 `gridSize = 128`）就会静默截断产出错误前缀和。`5d66370` 因此在 GL 侧加 `ENGINE_CORE_RELEASE_ASSERT`、CUDA 侧按约定 `PoisonCuda` 回退——「恰好压线」是最危险的状态：当前所有测试都通过，下一个改动就静默出错。
 
 **引证**
 - `claude-code/c890185e/0001`（2026-08-22，审稿意见原文：「CUDA 路径采用了 CUB 库的高性能 `DeviceScan::ExclusiveSum`，而 OpenGL 路径使用的是 3-pass 的自定义 GLSL 前缀和……论文未对此变量进行控制与剥离分析」）
 - 提交 `a021ad9`（2026-08-22，`feat(cuda): 新增三 pass Blelloch 前缀和消融开关（ENGINE_CUDA_SCAN）`）
-- 代码事实：`CudaSPHPipeline.cu` 文件头注释「Grid Build 默认使用 CUB `DeviceScan::ExclusiveSum`；`ENGINE_CUDA_SCAN=blelloch` 时切换到三 pass Blelloch 扫描（与 `grid_prefix_sum.glsl` 算法一致），用于消融实验」
+- 提交 `5d66370`（2026-08-22，`fix(renderer): 前缀和单 workgroup 扫描超限显式拦截`）
+- 代码事实：`CudaSPHPipeline.cu` 文件头注释与 `LaunchBlellochExclusiveScan` 的 `if (numBlocks > kScanBlockSize)` → `PoisonCuda(...)`
 
 ---
 
@@ -946,23 +945,9 @@ CUDA 用了 CUB 这种「生态工具链自带的高性能实现」，而 GL 侧
 
 ---
 
-### 8.6 单 workgroup 扫描上限：`gridSize` 一调大就静默出错
+### 8.6 扫描上限的显式拦截（已并入 8.4）
 
-**现象**
-`grid_prefix_sum.glsl` 的 Mode1 与 CUDA Blelloch 的 Step2 都依赖**单个 workgroup** 的 `shared temp[512]` 去扫描块和。当 `numBlocks > 512` 时会**静默截断**，产出错误的前缀和。
-
-**根因**
-当前 `gridSize = 64` → `G³ = 262144` → `numBlocks = 262144 / 512 = 512`，**恰好压线**。也就是说这条限制现在正好在边界上，一旦有人把网格调大（比如 `gridSize = 128`），前缀和就错，且**不会报错**。
-
-**决策**
-提交 `5d66370`：GL 侧加 `ENGINE_CORE_RELEASE_ASSERT`，CUDA 侧按项目约定 `PoisonCuda` 回退。
-
-**原因**
-「恰好压线」是最危险的状态——**当前所有测试都通过，而下一个改动就会静默出错**。这类限制必须显式拦截，不能靠注释提醒。
-
-**引证**
-- 提交 `5d66370`（2026-08-22，`fix(renderer): 前缀和单 workgroup 扫描超限显式拦截`）
-- 代码事实：`CudaSPHPipeline.cu` 中 `LaunchBlellochExclusiveScan` 的 `if (numBlocks > kScanBlockSize)` → `PoisonCuda("Blelloch scan block count exceeds single-workgroup limit")`
+内容已合并到 [8.4](#84-前缀和cub-devicescan-与手写三-pass-blelloch含单-workgroup-上限)，此处不再重复。
 
 ---
 
