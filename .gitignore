@@ -77,6 +77,9 @@ docs/*
 !docs/server/**
 !docs/simplification-audit/
 !docs/simplification-audit/**
+# AI 开发历史档案：从 Claude Code / Codex 对话历史提取的问题-决策记录
+!docs/ai-dev-history/
+!docs/ai-dev-history/**
 !docs/thesis/
 docs/thesis/*
 !docs/thesis/figures/
@@ -85,6 +88,12 @@ docs/thesis/*
 
 # Scripts (build scripts, ignored)
 scripts/
+# 目录被忽略时内部 ! 规则不生效，故按 docs/ 同样方式先放行目录、再逐个白名单
+!scripts/
+scripts/*
+# AI 对话历史提取脚本：可从本机历史复现语料，属于工程源码，需要入库
+!scripts/ai-history/
+!scripts/ai-history/*.py
 !docs/thesis/figures/scripted/scripts/
 !docs/thesis/figures/scripted/scripts/*.py
 # remotion/ 下的体检与出片脚本属于工程源码，需要入库
@@ -166,6 +175,9 @@ results_*_run.log
 # remotion/ 数据可视化工程（依赖不入库，渲染产物由 out/ 规则忽略）
 remotion/node_modules/
 remotion/dist/
+
+# Blender 讲解动画工程（用户要求整体不入库）
+blender_projects/
 
 # book/ LaTeX 编译产物
 book/main.bbl
