@@ -64,3 +64,15 @@ uv run --project docs/thesis/figures/scripted python benchmark/plot_word_revisio
   --output-dir docs/thesis/figures/scripted/word-revision
 ```
 
+图 6 的概念稿为 `word-revision/figure-06-sdf-concept.png`，使用内置图像生成工具制作。
+从左到右为三角网格、局部体素中心采样、有符号距离的符号切片和三线性插值查询。
+切片中蓝色为外部、橙色为内部。末图的蓝点表示八个相邻采样点，黑点表示查询位置。
+图中的几何和符号切片用于示意。
+
+<details>
+<summary>图 6 最终生成提示词</summary>
+
+> Edit the already generated clean four-panel mesh-to-SDF thesis illustration. Preserve panel positions, pure white, the gray stepped block wireframe and the translucent sample-grid panels on the left. Fix only panels 3 and 4. The third panel is a conceptual voxel-center sign slice: replace its orange/blue region with an unmistakable staircase of 100% uniformly colored whole square cells on the visible front grid plane, every color transition exactly along a horizontal or vertical grid edge, no diagonal boundary, no partially colored cell. The fourth panel must be a completely transparent wireframe cube seen from a slightly off-axis orthographic angle, with 8 separately visible blue circular corner markers exactly at all 8 vertex positions, including all hidden rear vertices; use light dashed hidden edges but still show bright blue dots at their vertices. Place a ninth dark query dot near the geometric center offset so it overlaps no vertex. No gray stepped silhouette in panel 4 if it interferes with seeing the cube. No words, numbers, formulas, watermark or decorative additions. Academic technical illustration, wide horizontal composition, readable at column width.
+
+</details>
+
