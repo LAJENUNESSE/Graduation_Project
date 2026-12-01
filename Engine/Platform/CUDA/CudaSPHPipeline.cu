@@ -23,6 +23,12 @@ namespace Engine
         // SPH Context（持有 CUDA-native 网格缓冲区）
         // ======================================================================
 
+        struct WCSPHResult
+        {
+            Vec4 position;
+            Vec4 velocity;
+        };
+
         struct SPHContextImpl
         {
             uint32_t*      d_cellHash;       // N × uint32
@@ -31,6 +37,7 @@ namespace Engine
             uint32_t*      d_sortedIndices;  // N × uint32
             PCISPHData*    d_pcisph;         // N × 48B
             RigidBodyData* d_rigidBody;      // maxRB × 112B
+            WCSPHResult*   d_forceResults;   // 按存活槽保存 WCSPH 输出
             Vec4*          d_surfaceNormals; // N × Vec4 (Akinci 表面法线)
             uint32_t*      d_blockSums;      // Blelloch 辅助（≥ ceil(G³/512)，消融开关用）
             void*          d_cubTemp;        // CUB 临时存储
@@ -65,6 +72,7 @@ namespace Engine
             ok      = ok && CUDA_CHECK(cudaMalloc(&ctx->d_sortedIndices, maxParticles * sizeof(uint32_t)));
             ok      = ok && CUDA_CHECK(cudaMalloc(&ctx->d_pcisph, maxParticles * sizeof(PCISPHData)));
             ok      = ok && CUDA_CHECK(cudaMalloc(&ctx->d_rigidBody, maxRigidBodies * sizeof(RigidBodyData)));
+            ok      = ok && CUDA_CHECK(cudaMalloc(&ctx->d_forceResults, maxParticles * sizeof(WCSPHResult)));
             ok      = ok && CUDA_CHECK(cudaMalloc(&ctx->d_surfaceNormals, maxParticles * sizeof(Vec4)));
             {
                 // Blelloch 辅助缓冲：ceil(G³/512) 个块和（gridSize=64 时恰 512 个）
@@ -102,6 +110,7 @@ namespace Engine
             cudaFree(ctx->d_sortedIndices);
             cudaFree(ctx->d_pcisph);
             cudaFree(ctx->d_rigidBody);
+            cudaFree(ctx->d_forceResults);
             cudaFree(ctx->d_surfaceNormals);
             cudaFree(ctx->d_blockSums);
             cudaFree(ctx->d_cubTemp);
@@ -189,11 +198,9 @@ namespace Engine
 
         // 刚体 SDF 边界力（WCSPH/PCISPH 共用）
         // hardProjection=true（仅 WCSPH，对齐 sph_force.glsl）：sdf<0 的粒子被硬投影回
-        // 表面并消除内向法向速度，修正即时写回粒子池并在后续刚体迭代间传播；
-        // px..vz 按引用传入正是为了传播该修正。PCISPH 迭代期不做投影（与 GL 一致）。
-        __device__ static void ComputeRigidBodyForce(GPUParticle*         particles,
-                                                     uint32_t             pid,
-                                                     float&               px,
+        // 表面并消除内向法向速度。修正通过引用在当前线程的刚体迭代间传播。
+        // PCISPH 迭代期不做投影（与 GL 一致）。
+        __device__ static void ComputeRigidBodyForce(float&               px,
                                                      float&               py,
                                                      float&               pz,
                                                      float&               vx,
@@ -315,18 +322,12 @@ namespace Engine
                         px += (-sdf + 0.001f) * wnx;
                         py += (-sdf + 0.001f) * wny;
                         pz += (-sdf + 0.001f) * wnz;
-                        particles[pid].posAndLife.x = px;
-                        particles[pid].posAndLife.y = py;
-                        particles[pid].posAndLife.z = pz;
 
                         if (vnDot < 0.0f)
                         {
                             vx -= vnDot * wnx;
                             vy -= vnDot * wny;
                             vz -= vnDot * wnz;
-                            particles[pid].velAndMaxLife.x = vx;
-                            particles[pid].velAndMaxLife.y = vy;
-                            particles[pid].velAndMaxLife.z = vz;
                         }
                     }
 
@@ -592,6 +593,7 @@ namespace Engine
         // ======================================================================
 
         // i 为存活槽索引（d_alive 非空时经其映射到池索引）；d_surfaceNormals 按槽索引
+        template<bool ComputeNormals>
         __global__ static void DensityKernel(GPUParticle*    particles,
                                              uint32_t*       d_cellStart,
                                              uint32_t*       d_cellCount,
@@ -612,10 +614,10 @@ namespace Engine
             float h  = p.smoothingRadius;
             float h2 = h * h;
 
-            float density = p.particleMass * Poly6(0.0f, h2, p.poly6Coeff);
+            [[maybe_unused]] float density = ComputeNormals ? 0.0f : p.particleMass * Poly6(0.0f, h2, p.poly6Coeff);
 
             // Akinci 表面法线累加器
-            float snx = 0.0f, sny = 0.0f, snz = 0.0f;
+            [[maybe_unused]] float snx = 0.0f, sny = 0.0f, snz = 0.0f;
 
             int gx0, gy0, gz0;
             PosToCell(px, py, pz, p.cellSize, gx0, gy0, gz0);
@@ -639,10 +641,9 @@ namespace Engine
                             float    dy2 = py - particles[pj].posAndLife.y;
                             float    dz2 = pz - particles[pj].posAndLife.z;
                             float    r2  = dx2 * dx2 + dy2 * dy2 + dz2 * dz2;
-                            density += p.particleMass * Poly6(r2, h2, p.poly6Coeff);
-
-                            // Akinci 表面法线: n += (m / ρ_j) * ∇W_spiky
-                            if (p.surfaceTension > 0.0f && r2 > 1e-12f && r2 < h2)
+                            if constexpr (!ComputeNormals)
+                                density += p.particleMass * Poly6(r2, h2, p.poly6Coeff);
+                            else if (r2 > 1e-12f && r2 < h2)
                             {
                                 float r     = sqrtf(r2);
                                 float densJ = particles[pj].params.z;
@@ -658,11 +659,13 @@ namespace Engine
                         }
                     }
 
-            particles[pid].params.z = density; // z=density
-            particles[pid].params.w = fmaxf(0.0f, p.gasConstant * (density - p.restDensity));
-
-            // 写出 Akinci 表面法线 (乘以 h)
-            d_surfaceNormals[i] = Vec4{h * snx, h * sny, h * snz, 0.0f};
+            if constexpr (ComputeNormals)
+                d_surfaceNormals[i] = Vec4{h * snx, h * sny, h * snz, 0.0f};
+            else
+            {
+                particles[pid].params.z = density;
+                particles[pid].params.w = fmaxf(0.0f, p.gasConstant * (density - p.restDensity));
+            }
         }
 
         void LaunchSPHDensity(void* ctxPtr, void* particles, const SPHParams& p, void* stream, const void* aliveList)
@@ -676,9 +679,16 @@ namespace Engine
             const uint32_t* dAlive = static_cast<const uint32_t*>(aliveList);
 
             uint32_t blocks = ((uint32_t)p.aliveCount + 255) / 256;
-            DensityKernel<<<blocks, 256, 0, strm>>>(devP, ctx->d_cellStart, ctx->d_cellCount, ctx->d_sortedIndices,
+            DensityKernel<false><<<blocks, 256, 0, strm>>>(devP, ctx->d_cellStart, ctx->d_cellCount, ctx->d_sortedIndices,
                                                     dAlive, ctx->d_surfaceNormals, p);
             CUDA_CHECK_KERNEL("DensityKernel");
+            if (p.surfaceTension > 0.0f)
+            {
+                // 同一 CUDA stream 保证密度写入完成后再读取邻居密度。
+                DensityKernel<true><<<blocks, 256, 0, strm>>>(devP, ctx->d_cellStart, ctx->d_cellCount,
+                                                              ctx->d_sortedIndices, dAlive, ctx->d_surfaceNormals, p);
+                CUDA_CHECK_KERNEL("SurfaceNormalKernel");
+            }
         }
 
         // ======================================================================
@@ -692,6 +702,7 @@ namespace Engine
                                            const uint32_t*  d_alive,
                                            RigidBodyData*   d_rigidBody,
                                            const Vec4*      d_surfaceNormals,
+                                           WCSPHResult*     d_forceResults,
                                            SPHParams        p,
                                            PCISPHIterParams ip)
         {
@@ -720,8 +731,8 @@ namespace Engine
             float fvx = 0.0f, fvy = 0.0f, fvz = 0.0f; // 粘性
             float fsx = 0.0f, fsy = 0.0f, fsz = 0.0f; // 表面张力
 
-            // Akinci 表面法线（从 DensityKernel 预计算）
-            Vec4 normalI = d_surfaceNormals[i];
+            // Akinci 表面法线仅在启用表面张力时写入。
+            Vec4 normalI = p.surfaceTension > 0.0f ? d_surfaceNormals[i] : Vec4{};
 
             int gx0, gy0, gz0;
             PosToCell(px, py, pz, p.cellSize, gx0, gy0, gz0);
@@ -791,7 +802,7 @@ namespace Engine
 
             // 刚体 SDF 边界力（含硬投影，与 sph_force.glsl 一致）
             float fbx, fby, fbz;
-            ComputeRigidBodyForce(particles, pid, px, py, pz, vx_i, vy_i, vz_i, h, ip.boundaryStiffness,
+            ComputeRigidBodyForce(px, py, pz, vx_i, vy_i, vz_i, h, ip.boundaryStiffness,
                                   ip.boundaryDamping, d_rigidBody, ip.rigidBodyCount, true, fbx, fby, fbz);
 
             // SPH warmup
@@ -817,10 +828,22 @@ namespace Engine
                 az *= s;
             }
 
-            // 积分速度（注意：不加重力，重力在 Simulate 阶段叠加）
-            particles[pid].velAndMaxLife.x += ax * p.deltaTime;
-            particles[pid].velAndMaxLife.y += ay * p.deltaTime;
-            particles[pid].velAndMaxLife.z += az * p.deltaTime;
+            // 重力在 Simulate 阶段叠加。先保存结果，避免邻居读到当前步的新状态。
+            d_forceResults[i] = WCSPHResult{
+                Vec4{px, py, pz, life},
+                Vec4{vx_i + ax * p.deltaTime, vy_i + ay * p.deltaTime, vz_i + az * p.deltaTime, maxLife}};
+        }
+
+        __global__ static void ApplyForceResultsKernel(GPUParticle* particles, const uint32_t* alive,
+                                                       const WCSPHResult* results, uint32_t aliveCount)
+        {
+            uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= aliveCount)
+                return;
+
+            uint32_t pid = alive ? alive[i] : i;
+            particles[pid].posAndLife = results[i].position;
+            particles[pid].velAndMaxLife = results[i].velocity;
         }
 
         void LaunchSPHForce(void*                   ctxPtr,
@@ -840,8 +863,11 @@ namespace Engine
 
             uint32_t blocks = ((uint32_t)p.aliveCount + 255) / 256;
             ForceKernel<<<blocks, 256, 0, strm>>>(devP, ctx->d_cellStart, ctx->d_cellCount, ctx->d_sortedIndices,
-                                                  dAlive, ctx->d_rigidBody, ctx->d_surfaceNormals, p, ip);
+                                                  dAlive, ctx->d_rigidBody, ctx->d_surfaceNormals,
+                                                  ctx->d_forceResults, p, ip);
             CUDA_CHECK_KERNEL("ForceKernel");
+            ApplyForceResultsKernel<<<blocks, 256, 0, strm>>>(devP, dAlive, ctx->d_forceResults, p.aliveCount);
+            CUDA_CHECK_KERNEL("ApplyForceResultsKernel");
         }
 
         // ======================================================================
@@ -880,8 +906,8 @@ namespace Engine
             float fvx = 0.0f, fvy = 0.0f, fvz = 0.0f; // 粘性
             float fsx = 0.0f, fsy = 0.0f, fsz = 0.0f; // 表面张力
 
-            // Akinci 表面法线（从 DensityKernel 预计算）
-            Vec4 normalI = d_surfaceNormals[i];
+            // Akinci 表面法线仅在启用表面张力时写入。
+            Vec4 normalI = p.surfaceTension > 0.0f ? d_surfaceNormals[i] : Vec4{};
 
             int gx0, gy0, gz0;
             PosToCell(px, py, pz, p.cellSize, gx0, gy0, gz0);
@@ -1218,7 +1244,7 @@ namespace Engine
             float predVx = pcisph[i].predictedVelAndDensity.x;
             float predVy = pcisph[i].predictedVelAndDensity.y;
             float predVz = pcisph[i].predictedVelAndDensity.z;
-            ComputeRigidBodyForce(particles, pid, px, py, pz, predVx, predVy, predVz, h, ip.boundaryStiffness,
+            ComputeRigidBodyForce(px, py, pz, predVx, predVy, predVz, h, ip.boundaryStiffness,
                                   ip.boundaryDamping, d_rigidBody, ip.rigidBodyCount, false, fbx, fby, fbz);
 
             // SPH warmup

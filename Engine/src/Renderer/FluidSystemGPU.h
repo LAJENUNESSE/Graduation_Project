@@ -126,6 +126,7 @@ namespace Engine
         uint32_t m_LastAliveCount  = 0;
 
         // PCISPH
+        Ref<ShaderStorageBuffer> m_WCSPHResultBuffer;   // 2 × vec4/存活槽，binding 9
         Ref<ShaderStorageBuffer> m_PCISPHBuffer;        // 48B/particle
         Ref<ShaderStorageBuffer> m_RigidBodyBuffer;     // 112B × MAX_RIGID_BODIES
         Ref<ShaderStorageBuffer> m_MeshSDFMetaBuffer;   // Mesh SDF 元数据, binding 10

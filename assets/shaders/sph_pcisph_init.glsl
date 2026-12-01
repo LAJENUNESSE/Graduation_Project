@@ -157,7 +157,7 @@ void main()
     vec3 fSurfTension = vec3(0.0);
 
     // Akinci 表面法线（从 density pass 预计算）
-    vec3 normalI = surfaceNormals[gid].xyz;
+    vec3 normalI = u_SurfaceTension > 0.0 ? surfaceNormals[gid].xyz : vec3(0.0);
 
     // 遍历 3x3x3 邻域 cells
     ivec3 myCell = ivec3(floor(posI / u_CellSize));

@@ -39,6 +39,12 @@ struct GPUMeshSDFBody
     vec4 gridParams;
 };
 
+struct WCSPHResult
+{
+    vec4 position;
+    vec4 velocity;
+};
+
 #ifdef VULKAN
 // Vulkan 路径：所有 SSBO set=0；统一 SPHParams UBO (binding=12) + push constant
 layout(std430, set = 0, binding = 0) buffer ParticlePool   { GPUParticle particles[];   };
@@ -50,6 +56,8 @@ layout(std430, set = 0, binding = 8) readonly buffer SurfaceNormals { vec4 surfa
 layout(std430, set = 0, binding = 3) readonly buffer RigidBodyBuffer { GPURigidBody rigidBodies[]; };
 layout(std430, set = 0, binding = 10) readonly buffer MeshSDFBuffer { GPUMeshSDFBody meshSDFBodies[]; };
 layout(std430, set = 0, binding = 11) readonly buffer MeshSDFVoxelBuffer { float meshSDFVoxels[]; };
+
+layout(std430, set = 0, binding = 9) buffer ForceResults { WCSPHResult forceResults[]; };
 
 layout(std140, set = 0, binding = 12) uniform SPHParams
 {
@@ -69,7 +77,7 @@ layout(push_constant) uniform PushConstants
 
 #define u_AliveCount         int(pc.u_AliveCountPC)
 #define u_DeltaTime          pc.u_DeltaTimePC
-#define u_UsePredictedPos    int(pc.u_UsePredictedPosPC)
+#define u_ApplyForceResult    int(pc.u_UsePredictedPosPC)
 #define u_Gravity            u_GravityAndSmoothingRadius.xyz
 #define u_SmoothingRadius    u_GravityAndSmoothingRadius.w
 #define u_ParticleMass       u_MassDensityGasViscosity.x
@@ -99,6 +107,9 @@ layout(std430, binding = 3) readonly buffer RigidBodyBuffer { GPURigidBody rigid
 layout(std430, binding = 10) readonly buffer MeshSDFBuffer { GPUMeshSDFBody meshSDFBodies[]; };
 layout(std430, binding = 11) readonly buffer MeshSDFVoxelBuffer { float meshSDFVoxels[]; };
 
+layout(std430, binding = 9) buffer ForceResults { WCSPHResult forceResults[]; };
+
+uniform int   u_ApplyForceResult;
 uniform int   u_AliveCount;
 uniform float u_SmoothingRadius;
 uniform float u_ParticleMass;
@@ -175,6 +186,13 @@ void main()
     uint myAliveIdx = gid;
     uint myParticleIdx = aliveIndices[myAliveIdx];
 
+    if (u_ApplyForceResult != 0)
+    {
+        particles[myParticleIdx].posAndLife.xyz = forceResults[gid].position.xyz;
+        particles[myParticleIdx].velAndMaxLife.xyz = forceResults[gid].velocity.xyz;
+        return;
+    }
+
     vec3 posI = particles[myParticleIdx].posAndLife.xyz;
     vec3 velI = particles[myParticleIdx].velAndMaxLife.xyz;
     float densityI  = particles[myParticleIdx].params.z;
@@ -189,7 +207,7 @@ void main()
     vec3 fSurfaceTension = vec3(0.0);
 
     // Akinci 表面法线（从 density pass 预计算）
-    vec3 normalI = surfaceNormals[gid].xyz;
+    vec3 normalI = u_SurfaceTension > 0.0 ? surfaceNormals[gid].xyz : vec3(0.0);
 
     ivec3 myCell = ivec3(floor(posI / u_CellSize));
 
@@ -296,13 +314,11 @@ void main()
             {
                 // Hard projection: push position back to surface
                 posI += (-sdf + 0.001) * worldNormal;
-                particles[myParticleIdx].posAndLife.xyz = posI;
                 // Kill inward velocity component
                 float vn = dot(velRel, worldNormal);
                 if (vn < 0.0)
                 {
                     velI -= vn * worldNormal;
-                    particles[myParticleIdx].velAndMaxLife.xyz = velI;
                 }
             }
 
@@ -337,12 +353,10 @@ void main()
             if (sdf < 0.0)
             {
                 posI += (-sdf + 0.001) * worldNormal;
-                particles[myParticleIdx].posAndLife.xyz = posI;
                 float vn = dot(velRel, worldNormal);
                 if (vn < 0.0)
                 {
                     velI -= vn * worldNormal;
-                    particles[myParticleIdx].velAndMaxLife.xyz = velI;
                 }
             }
 
@@ -369,8 +383,9 @@ void main()
     if (accelMag > maxAccel)
         sphAccel *= maxAccel / accelMag;
 
-    // 直接应用到速度（simulate pass 之后会再叠加重力 + 阻尼）
-    particles[myParticleIdx].velAndMaxLife.xyz += sphAccel * u_DeltaTime;
+    // 等所有线程读取完邻域状态，再由下一次调度写回粒子池。
+    forceResults[gid].position = vec4(posI, 0.0);
+    forceResults[gid].velocity = vec4(velI + sphAccel * u_DeltaTime, 0.0);
 }
 float sampleMeshSDF(int bodyIndex, vec3 localPos)
 {

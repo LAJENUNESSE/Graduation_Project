@@ -770,7 +770,9 @@ namespace Engine
         uint32_t gridSize = (m_MaxParticles <= 8000) ? 16 : (m_MaxParticles <= 30000) ? 32 : 64;
 
         m_Grid.Init(m_MaxParticles, gridSize, cellSize);
-        m_SPHInitialized = true;
+        m_SurfaceNormalBuffer = ShaderStorageBuffer::CreateGPUOnly(m_MaxParticles * sizeof(glm::vec4), 8);
+        m_WCSPHResultBuffer   = ShaderStorageBuffer::CreateGPUOnly(m_MaxParticles * 2 * sizeof(glm::vec4), 9);
+        m_SPHInitialized      = true;
     }
 
     void ParticleSystemGPU::InitPCISPH()
@@ -1129,6 +1131,7 @@ namespace Engine
                     m_Grid.Build(m_LastAliveCount);
 
                     // Pass 2b: SPH Density
+                    m_SurfaceNormalBuffer->Bind(8);
                     m_SPHShaders.DensityShader->Bind();
                     m_SPHShaders.DensityShader->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
                     m_SPHShaders.DensityShader->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
@@ -1138,10 +1141,18 @@ namespace Engine
                     m_SPHShaders.DensityShader->SetInt("u_GridSize", gridSize);
                     m_SPHShaders.DensityShader->SetFloat("u_CellSize", cellSize);
                     m_SPHShaders.DensityShader->SetFloat("u_Poly6Coeff", kp.poly6Coeff);
+                    m_SPHShaders.DensityShader->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
 
                     uint32_t sphGroups = (m_LastAliveCount + 255) / 256;
+                    m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 0);
                     RenderCommand::DispatchCompute(sphGroups);
                     RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+                    if (emitter.SPH.SurfaceTension > 0.0f)
+                    {
+                        m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 1);
+                        RenderCommand::DispatchCompute(sphGroups);
+                        RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+                    }
 
                     if (emitter.SPH.PCISPHEnabled)
                     {
@@ -1235,7 +1246,9 @@ namespace Engine
                     else
                     {
                         // ---- 现有 WCSPH 路径: SPH Force ----
+                        m_WCSPHResultBuffer->Bind(9);
                         m_SPHShaders.ForceShader->Bind();
+                        m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 0);
                         m_SPHShaders.ForceShader->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
                         m_SPHShaders.ForceShader->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
                         m_SPHShaders.ForceShader->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
@@ -1257,10 +1270,14 @@ namespace Engine
                                                           RigidBodyUploadFilter::RequireRigidBodyComponent);
                             m_RigidBodyBuffer->Bind(3);
                         }
+                        m_SPHShaders.ForceShader->SetInt("u_MeshSDFCount", 0);
                         m_SPHShaders.ForceShader->SetInt("u_RigidBodyCount", static_cast<int>(rigidBodyCount));
                         m_SPHShaders.ForceShader->SetFloat("u_BoundaryStiffness", emitter.SPH.BoundaryStiffness);
                         m_SPHShaders.ForceShader->SetFloat("u_BoundaryDamping", emitter.SPH.BoundaryDamping);
 
+                        RenderCommand::DispatchCompute(sphGroups);
+                        RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+                        m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 1);
                         RenderCommand::DispatchCompute(sphGroups);
                         RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
                     }
@@ -1899,13 +1916,6 @@ namespace Engine
             auto vkSPHUBO = std::dynamic_pointer_cast<VulkanUniformBuffer>(m_SPHParamsUBO);
             ENGINE_CORE_RELEASE_ASSERT(vkSPHUBO, "[Particle][Vulkan] SPH UBO 转型失败");
 
-            // 粒子 SPH binding=8 用 alive list 占位（无专属 SurfaceNormalBuffer）。
-            // shader 内 u_SurfaceTension>0 时会向该 binding 写入，会损坏 alive list。
-            // 若启用粒子表面张力，需先实装 m_SurfaceNormalBuffer。
-            ENGINE_CORE_RELEASE_ASSERT(
-                emitter.SPH.SurfaceTension == 0.0f,
-                "[Particle][Vulkan] SurfaceTension>0 需要专属 SurfaceNormalBuffer，当前 binding=8 是 alive list 占位");
-
             // Grid 注入外部 buffer + 每帧首次 ResetFrameResources（D-5/D-12）
             m_Grid.SetExternalBuffers(m_ParticleBuffer, m_AliveList, nullptr);
             m_Grid.ResetFrameResources();
@@ -1914,63 +1924,76 @@ namespace Engine
 
             auto dispatchSPH = [&](const VulkanComputePipelineHandle&    pipe,
                                    const Ref<VulkanDescriptorSetLayout>& layout, bool bindRigid, bool bindMeshSDF,
-                                   bool bindSN)
+                                   bool bindSN, uint32_t mode = 0u, VkDescriptorSet existingSet = VK_NULL_HANDLE)
             {
-                VkDescriptorSet set = descriptorPool->Allocate(layout->GetHandle());
-                ENGINE_CORE_RELEASE_ASSERT(set != VK_NULL_HANDLE, "[Particle][Vulkan] SPH pool 耗尽");
-
-                VulkanDescriptorWriter w;
-                w.WriteBuffer(0, particleBuf, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                w.WriteBuffer(2, aliveListBuf, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                if (bindRigid)
+                VkDescriptorSet set = existingSet;
+                if (set == VK_NULL_HANDLE)
                 {
-                    // 已由上方 InitRigidBodyBuffer 无条件懒创建；耦合关闭时为占位
-                    // （shader 侧 rigidBodyCount=0 不采样）
-                    w.WriteBuffer(3, bufferOf(m_RigidBodyBuffer), 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                }
-                w.WriteBuffer(5, bufferOf(m_Grid.GetCellStart()), 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                w.WriteBuffer(6, bufferOf(m_Grid.GetCellCount()), 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                w.WriteBuffer(7, bufferOf(m_Grid.GetSortedIndices()), 0, VK_WHOLE_SIZE,
-                              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                // 粒子 SPH 没有专属 surface normal buffer（OpenGL 路径也没分配），
-                // density shader 仍声明 binding=8 — 用 alive list 占位以满足布局，
-                // shader 内仅在 u_SurfaceTension > 0 时写入；粒子默认 SurfaceTension=0 时未触发，
-                // 写入位置实际是 alive list 但不会被采样。这是当前 OpenGL 路径同款 trade-off。
-                // TODO: 若启用粒子 surface tension，需补 m_SurfaceNormalBuffer。
-                if (bindSN)
-                    w.WriteBuffer(8, aliveListBuf, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                // MeshSDF binding 10/11：占位 SSBO（粒子 SPH 不采样，仅满足 layout
-                // 完整性使 validation 归零）
-                if (bindMeshSDF)
-                {
-                    w.WriteBuffer(10, bufferOf(m_VulkanResources->MeshSDFMetaPlaceholder), 0, VK_WHOLE_SIZE,
-                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                    w.WriteBuffer(11, bufferOf(m_VulkanResources->MeshSDFVoxelPlaceholder), 0, VK_WHOLE_SIZE,
-                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                }
+                    set = descriptorPool->Allocate(layout->GetHandle());
+                    ENGINE_CORE_RELEASE_ASSERT(set != VK_NULL_HANDLE, "[Particle][Vulkan] SPH pool 耗尽");
 
-                w.WriteBuffer(PARTICLE_SPH_UBO_BINDING, vkSPHUBO->GetBuffer(), 0, sizeof(ParticleSPHParamsUBO),
-                              VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-                w.UpdateSet(device, set);
+                    VulkanDescriptorWriter w;
+                    w.WriteBuffer(0, particleBuf, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    w.WriteBuffer(2, aliveListBuf, 0, VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    if (bindRigid)
+                    {
+                        // 已由上方 InitRigidBodyBuffer 无条件懒创建；耦合关闭时为占位
+                        // （shader 侧 rigidBodyCount=0 不采样）
+                        w.WriteBuffer(3, bufferOf(m_RigidBodyBuffer), 0, VK_WHOLE_SIZE,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    }
+                    w.WriteBuffer(5, bufferOf(m_Grid.GetCellStart()), 0, VK_WHOLE_SIZE,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    w.WriteBuffer(6, bufferOf(m_Grid.GetCellCount()), 0, VK_WHOLE_SIZE,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    w.WriteBuffer(7, bufferOf(m_Grid.GetSortedIndices()), 0, VK_WHOLE_SIZE,
+                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    if (bindSN)
+                        w.WriteBuffer(8, bufferOf(m_SurfaceNormalBuffer), 0, VK_WHOLE_SIZE,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    // MeshSDF binding 10/11：占位 SSBO（粒子 SPH 不采样，仅满足 layout
+                    // 完整性使 validation 归零）
+                    if (bindMeshSDF)
+                    {
+                        w.WriteBuffer(9, bufferOf(m_WCSPHResultBuffer), 0, VK_WHOLE_SIZE,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                        w.WriteBuffer(10, bufferOf(m_VulkanResources->MeshSDFMetaPlaceholder), 0, VK_WHOLE_SIZE,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                        w.WriteBuffer(11, bufferOf(m_VulkanResources->MeshSDFVoxelPlaceholder), 0, VK_WHOLE_SIZE,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    }
+
+                    w.WriteBuffer(PARTICLE_SPH_UBO_BINDING, vkSPHUBO->GetBuffer(), 0, sizeof(ParticleSPHParamsUBO),
+                                  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+                    w.UpdateSet(device, set);
+                }
 
                 cmdBuf.BindComputePipeline(pipe.Pipeline);
                 cmdBuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipe.Layout, 0, {set});
 
-                ParticleSPHPushConstants pcVal{m_LastAliveCount, clampedDt, 0u};
+                ParticleSPHPushConstants pcVal{m_LastAliveCount, clampedDt, mode};
                 cmdBuf.PushConstants(pipe.Layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcVal), &pcVal);
 
                 uint32_t groups = (m_LastAliveCount + 255) / 256;
                 if (groups > 0)
                     cmdBuf.Dispatch(groups, 1, 1);
                 ssboBarrierFn();
+                return set;
             };
 
             // SPH Density
-            dispatchSPH(m_VulkanResources->SPHDensityPipeline, m_VulkanResources->SPHDensityLayout,
-                        /*Rigid=*/false, /*MeshSDF=*/false, /*SN=*/true);
+            VkDescriptorSet densitySet =
+                dispatchSPH(m_VulkanResources->SPHDensityPipeline, m_VulkanResources->SPHDensityLayout,
+                            /*Rigid=*/false, /*MeshSDF=*/false, /*SN=*/true);
+            if (emitter.SPH.SurfaceTension > 0.0f)
+                dispatchSPH(m_VulkanResources->SPHDensityPipeline, m_VulkanResources->SPHDensityLayout,
+                            /*Rigid=*/false, /*MeshSDF=*/false, /*SN=*/true, /*ComputeNormals=*/1u, densitySet);
             // SPH Force（WCSPH）
+            VkDescriptorSet forceSet =
+                dispatchSPH(m_VulkanResources->SPHForcePipeline, m_VulkanResources->SPHForceLayout,
+                            /*Rigid=*/true, /*MeshSDF=*/true, /*SN=*/true);
             dispatchSPH(m_VulkanResources->SPHForcePipeline, m_VulkanResources->SPHForceLayout,
-                        /*Rigid=*/true, /*MeshSDF=*/true, /*SN=*/true);
+                        /*Rigid=*/true, /*MeshSDF=*/true, /*SN=*/true, /*ApplyForceResult=*/1u, forceSet);
         }
 
         // ============================================================

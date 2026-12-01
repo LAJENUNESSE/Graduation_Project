@@ -455,6 +455,7 @@ namespace Engine
         float    cellSize = smoothingRadius;
         uint32_t gridSize = SPH_GRID_SIZE;
         m_Grid.Init(m_ParticleCount, gridSize, cellSize);
+        m_WCSPHResultBuffer = ShaderStorageBuffer::CreateGPUOnly(m_ParticleCount * 2 * sizeof(glm::vec4), 9);
 
         // Akinci 表面法线 SSBO: vec4 per particle, binding 8
         m_SurfaceNormalBuffer = ShaderStorageBuffer::CreateGPUOnly(m_ParticleCount * sizeof(glm::vec4), 8);
@@ -638,11 +639,17 @@ namespace Engine
         m_SPHShaders.DensityShader->SetFloat("u_CellSize", cellSize);
         m_SPHShaders.DensityShader->SetFloat("u_Poly6Coeff", kp.poly6Coeff);
         m_SPHShaders.DensityShader->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
-        m_SPHShaders.DensityShader->SetFloat("u_SurfaceTension", emitter.SurfaceTension);
 
         uint32_t sphGroups = (m_ParticleCount + 255) / 256;
+        m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 0);
         RenderCommand::DispatchCompute(sphGroups);
         RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+        if (emitter.SurfaceTension > 0.0f)
+        {
+            m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 1);
+            RenderCommand::DispatchCompute(sphGroups);
+            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+        }
 
         if (emitter.PCISPHEnabled)
         {
@@ -721,7 +728,7 @@ namespace Engine
                 m_MeshSDFMetaBuffer->Bind(10);
             if (m_MeshSDFVoxelBuffer)
                 m_MeshSDFVoxelBuffer->Bind(11);
-            m_SurfaceNormalBuffer->Bind(8); // Akinci 表面法线（density pass 已写入）
+            m_SurfaceNormalBuffer->Bind(8); // Akinci 表面法线（开启时由独立调度写入）
 
             // PCISPH Init
             m_SPHShaders.PCISPHInit->Bind();
@@ -794,8 +801,10 @@ namespace Engine
         else
         {
             // --- WCSPH path ---
-            m_SurfaceNormalBuffer->Bind(8); // Akinci 表面法线（density pass 已写入）
+            m_SurfaceNormalBuffer->Bind(8); // Akinci 表面法线（开启时由独立调度写入）
+            m_WCSPHResultBuffer->Bind(9);
             m_SPHShaders.ForceShader->Bind();
+            m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 0);
             m_SPHShaders.ForceShader->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
             m_SPHShaders.ForceShader->SetFloat("u_SmoothingRadius", kp.h);
             m_SPHShaders.ForceShader->SetFloat("u_ParticleMass", emitter.ParticleMass);
@@ -879,6 +888,9 @@ namespace Engine
             m_SPHShaders.ForceShader->SetFloat("u_BoundaryStiffness", emitter.BoundaryStiffness);
             m_SPHShaders.ForceShader->SetFloat("u_BoundaryDamping", emitter.BoundaryDamping);
 
+            RenderCommand::DispatchCompute(sphGroups);
+            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+            m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 1);
             RenderCommand::DispatchCompute(sphGroups);
             RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
         }
@@ -1611,6 +1623,9 @@ namespace Engine
                     if (bindSurfaceNormal && m_SurfaceNormalBuffer)
                         w.WriteBuffer(8, bufferOf(m_SurfaceNormalBuffer), 0, VK_WHOLE_SIZE,
                                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    if (cachedIndex == 1)
+                        w.WriteBuffer(9, bufferOf(m_WCSPHResultBuffer), 0, VK_WHOLE_SIZE,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
                     if (bindMeshSDF)
                     {
                         // 已由上方 InitMeshSDFBuffer 无条件懒创建；耦合关闭时为占位
@@ -1647,6 +1662,10 @@ namespace Engine
             dispatchSPH(m_VulkanResources->SPHDensityPipeline, m_VulkanResources->SPHDensityLayout,
                         /*PCISPH=*/false, /*Rigid=*/false, /*MeshSDF=*/false, /*SN=*/true,
                         /*Grid=*/true, /*UsePred=*/0u, /*cached=*/0);
+            if (emitter.SurfaceTension > 0.0f)
+                dispatchSPH(m_VulkanResources->SPHDensityPipeline, m_VulkanResources->SPHDensityLayout,
+                            /*PCISPH=*/false, /*Rigid=*/false, /*MeshSDF=*/false, /*SN=*/true,
+                            /*Grid=*/true, /*ComputeNormals=*/1u, /*cached=*/0);
 
             if (emitter.PCISPHEnabled)
             {
@@ -1684,10 +1703,13 @@ namespace Engine
             else
             {
                 // ---- WCSPH Force ----
-                // bindings: 0(P), 2(alive), 3(rigid), 5/6/7(grid), 8(SN read), 10/11(meshSDF)
+                // bindings: 0(P), 2(alive), 3(rigid), 5/6/7(grid), 8(SN read), 9(结果), 10/11(meshSDF)
                 dispatchSPH(m_VulkanResources->SPHForcePipeline, m_VulkanResources->SPHForceLayout,
                             /*PCISPH=*/false, /*Rigid=*/true, /*MeshSDF=*/true, /*SN=*/true,
                             /*Grid=*/true, /*UsePred=*/0u, /*cached=*/1);
+                dispatchSPH(m_VulkanResources->SPHForcePipeline, m_VulkanResources->SPHForceLayout,
+                            /*PCISPH=*/false, /*Rigid=*/true, /*MeshSDF=*/true, /*SN=*/true,
+                            /*Grid=*/true, /*ApplyForceResult=*/1u, /*cached=*/1);
             }
         }
 

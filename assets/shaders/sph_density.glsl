@@ -57,7 +57,7 @@ layout(push_constant) uniform PushConstants
 #define u_BoundaryStiffness  u_BoundaryParams.x
 #define u_BoundaryDamping    u_BoundaryParams.y
 #define u_WarmupTime         u_BoundaryParams.z
-#define u_SurfaceTension     u_BoundaryParams.w
+#define u_ComputeNormals     int(pc.u_UsePredictedPosPC)
 #define u_RigidBodyCount     int(u_SDFCounts.x)
 #define u_MeshSDFCount       int(u_SDFCounts.y)
 #define u_MeshSDFVoxelCount  int(u_SDFCounts.z)
@@ -79,7 +79,7 @@ uniform int   u_GridSize;
 uniform float u_CellSize;
 uniform float u_Poly6Coeff;        // 315 / (64 * π * h^9), CPU 预计算
 uniform float u_SpikyCoeff;        // -45 / (π * h^6), CPU 预计算（表面法线需要）
-uniform float u_SurfaceTension;    // γ, 0=关闭（控制是否计算表面法线）
+uniform int   u_ComputeNormals;    // 0=密度及压力，1=读取当前步密度后计算法线
 #endif
 
 // Poly6 kernel: W(r, h) = u_Poly6Coeff * (h² - r²)³
@@ -129,8 +129,8 @@ void main()
     vec3 posI = particles[myParticleIdx].posAndLife.xyz;
     float h = u_SmoothingRadius;
 
-    // 自身贡献
-    float density = u_ParticleMass * poly6(0.0, h);
+    bool computeNormals = u_ComputeNormals != 0;
+    float density = computeNormals ? 0.0 : u_ParticleMass * poly6(0.0, h);
 
     // Akinci 表面法线: n_i = h * Σ (m_j / ρ_j) * ∇W_spiky(r_ij)
     vec3 surfaceNormal = vec3(0.0);
@@ -165,26 +165,26 @@ void main()
             vec3 diff = posI - posJ;
             float r2 = dot(diff, diff);
 
-            density += u_ParticleMass * poly6(r2, h);
+            if (r2 >= h * h)
+                continue;
 
-            // 表面法线累加: n += (m_j / ρ_j) * ∇W_spiky
-            if (u_SurfaceTension > 0.0)
+            if (!computeNormals)
+                density += u_ParticleMass * poly6(r2, h);
+            else if (r2 > 1e-12)
             {
                 float dist = sqrt(r2);
-                float densityJ = particles[neighborParticleIdx].params.z;
-                if (densityJ < 0.0001) densityJ = 0.0001;
+                float densityJ = max(particles[neighborParticleIdx].params.z, 0.0001);
                 surfaceNormal += (u_ParticleMass / densityJ) * spikyGrad(diff, dist, h);
             }
         }
     }
 
-    // 状态方程: P = k * (ρ - ρ_0)，clamp 负压力防止粒子异常吸引
-    float pressure = max(0.0, u_GasConstant * (density - u_RestDensity));
-
-    // 写入 params.zw (不影响 sizeStart/sizeEnd in params.xy)
-    particles[myParticleIdx].params.z = density;
-    particles[myParticleIdx].params.w = pressure;
-
-    // 写出 Akinci 表面法线 (乘以 h 得到最终 n_i)
-    surfaceNormals[gid] = (u_SurfaceTension > 0.0) ? vec4(h * surfaceNormal, 0.0) : vec4(0.0);
+    if (computeNormals)
+        surfaceNormals[gid] = vec4(h * surfaceNormal, 0.0);
+    else
+    {
+        // 线性状态方程，截断负压力。
+        particles[myParticleIdx].params.z = density;
+        particles[myParticleIdx].params.w = max(0.0, u_GasConstant * (density - u_RestDensity));
+    }
 }

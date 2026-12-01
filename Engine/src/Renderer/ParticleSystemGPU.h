@@ -93,8 +93,10 @@ namespace Engine
         bool m_SPHInitialized = false;
 
         // PCISPH
-        Ref<ShaderStorageBuffer> m_PCISPHBuffer;    // binding 1 during SPH, 48B/particle
-        Ref<ShaderStorageBuffer> m_RigidBodyBuffer; // binding 3 during SPH, 112B × MAX_RIGID_BODIES
+        Ref<ShaderStorageBuffer> m_SurfaceNormalBuffer; // vec4/存活槽，binding 8
+        Ref<ShaderStorageBuffer> m_WCSPHResultBuffer;   // 2 × vec4/存活槽，binding 9
+        Ref<ShaderStorageBuffer> m_PCISPHBuffer;        // binding 1 during SPH, 48B/particle
+        Ref<ShaderStorageBuffer> m_RigidBodyBuffer;     // binding 3 during SPH, 112B × MAX_RIGID_BODIES
         bool                     m_PCISPHInitialized = false;
 
         void InitPCISPH();
