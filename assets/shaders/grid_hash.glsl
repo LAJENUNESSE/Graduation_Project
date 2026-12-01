@@ -55,10 +55,20 @@ uniform int   u_UsePredictedPos;
 #endif
 
 // 空间哈希：将 3D 坐标映射到 1D cell index
+int wrapCellCoordinate(int coordinate, int gridSize)
+{
+    // GLSL 整数取模只对非负操作数有定义。~coordinate 将负坐标映射到非负区间。
+    if (coordinate < 0)
+        return gridSize - 1 - (~coordinate % gridSize);
+    return coordinate % gridSize;
+}
+
 uint hashCell(ivec3 cell)
 {
     // Wrap negative coordinates into [0, gridSize)
-    cell = ((cell % u_GridSize) + u_GridSize) % u_GridSize;
+    cell = ivec3(wrapCellCoordinate(cell.x, u_GridSize),
+                 wrapCellCoordinate(cell.y, u_GridSize),
+                 wrapCellCoordinate(cell.z, u_GridSize));
     return uint(cell.x + cell.y * u_GridSize + cell.z * u_GridSize * u_GridSize);
 }
 

@@ -145,9 +145,19 @@ float C_spline(float r, float h)
     return 0.0;
 }
 
+int wrapCellCoordinate(int coordinate, int gridSize)
+{
+    // GLSL 整数取模只对非负操作数有定义。~coordinate 将负坐标映射到非负区间。
+    if (coordinate < 0)
+        return gridSize - 1 - (~coordinate % gridSize);
+    return coordinate % gridSize;
+}
+
 uint hashCell(ivec3 cell, int gridSize)
 {
-    cell = ((cell % gridSize) + gridSize) % gridSize;
+    cell = ivec3(wrapCellCoordinate(cell.x, gridSize),
+                 wrapCellCoordinate(cell.y, gridSize),
+                 wrapCellCoordinate(cell.z, gridSize));
     return uint(cell.x + cell.y * gridSize + cell.z * gridSize * gridSize);
 }
 
