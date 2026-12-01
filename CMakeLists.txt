@@ -22,14 +22,14 @@ option(ENGINE_ENABLE_CUDA "Enable CUDA compute sidecar for particle / SPH / flui
 
 # CUDA Configuration (optional)
 if(ENGINE_ENABLE_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+        # 在编译器探测写入默认架构前设置项目默认值，保留命令行和环境变量覆盖。
+        set(CMAKE_CUDA_ARCHITECTURES 86)
+    endif()
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        # 默认面向本地 RTX 3050 Ti (Ampere, CC 8.6)；可加 75 Turing / 89 Ada 覆盖更广设备
-        set(CMAKE_CUDA_ARCHITECTURES 86)
-    endif()
 endif()
 
 # Detect and enable compiler cache launcher (sccache/ccache) for local builds.
