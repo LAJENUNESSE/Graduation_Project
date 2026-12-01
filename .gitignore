@@ -197,3 +197,9 @@ AAA_*.pre-v3.docx.bak
 .tmp/
 .workbuddy/
 book/main.synctex.gz
+
+# 本地备份目录
+Backup/
+
+# 毕业论文答辩
+dabian/
