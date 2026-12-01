@@ -51,3 +51,16 @@ CUDA端到端耗时构成、实时帧预算和逐帧耗时分布七组正式实�
 $O(N)$线仅表示锚定于OpenGL 10000粒子结果的参考斜率，不是额外实验数据。绘图
 脚本拒绝处理未通过正确性门槛的实验组。
 
+## Word 修订图件
+
+由仓库根目录执行以下命令。新版图 9 对照 GPU 调度绘制，更新方法图目录中的对应文件。
+新版图 13 与 PCISPH 逐帧补图使用 Word 正式矩阵，输出到独立目录。
+
+```powershell
+uv run --project docs/thesis/figures/scripted python docs/thesis/figures/scripted/scripts/generate_method_figures.py `
+  --solver-pipeline-only
+uv run --project docs/thesis/figures/scripted python benchmark/plot_word_revision.py `
+  --results-dir benchmark/results/run_20260901_000119 `
+  --output-dir docs/thesis/figures/scripted/word-revision
+```
+

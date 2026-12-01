@@ -219,7 +219,7 @@ def save_figure(figure, output_dir: Path, stem: str) -> None:
         )
 
 
-def plot_compute_time(plt, grouped, output_dir: Path) -> None:
+def plot_compute_time(plt, grouped, output_dir: Path, *, show_error_bar_note: bool = False) -> None:
     figure, axes = plt.subplots(1, 2, figsize=(7.0, 2.65), sharex=True)
     for axis, solver in zip(axes, SOLVERS, strict=True):
         for backend in BACKENDS:
@@ -245,7 +245,10 @@ def plot_compute_time(plt, grouped, output_dir: Path) -> None:
         axis.grid(True, which="major", linewidth=0.45, alpha=0.35)
     axes[0].set_ylabel("GPU计算耗时（ms，对数坐标）")
     axes[0].legend(frameon=False)
-    figure.tight_layout(w_pad=1.2)
+    if show_error_bar_note:
+        figure.text(0.5, 0.01, "数据点为均值，误差条为 ±1 个标准差。每组 5 次运行，每次 1,000 帧。",
+                    ha="center", fontsize=8)
+    figure.tight_layout(w_pad=1.2, rect=(0, 0.075, 1, 1) if show_error_bar_note else None)
     save_figure(figure, output_dir, "compute-time-comparison")
     plt.close(figure)
 

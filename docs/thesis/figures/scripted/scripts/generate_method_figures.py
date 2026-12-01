@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from itertools import product
 from pathlib import Path
 
@@ -22,7 +23,7 @@ from generate_formula_figures import (
 import matplotlib.pyplot as plt
 from matplotlib import colormaps
 from matplotlib.axes import Axes
-from matplotlib.patches import Circle, FancyArrowPatch, FancyBboxPatch, Rectangle
+from matplotlib.patches import Circle, FancyArrowPatch, FancyBboxPatch
 
 
 SERIES_PURPLE = "#7A3E9D"
@@ -342,16 +343,16 @@ def add_flow_node(
 ) -> FancyBboxPatch:
     x, y = center
     patch = FancyBboxPatch(
-        (x - width / 2, y - 0.19),
+        (x - width / 2, y - 0.26),
         width,
-        0.38,
+        0.52,
         boxstyle="round,pad=0.025,rounding_size=0.04",
         facecolor=color,
         edgecolor=TEXT_COLOR,
         linewidth=0.75,
     )
     axis.add_patch(patch)
-    axis.text(x, y, text, ha="center", va="center", fontsize=7.5)
+    axis.text(x, y, text, ha="center", va="center", fontsize=10)
     return patch
 
 
@@ -370,57 +371,39 @@ def connect_nodes(axis: Axes, start: tuple[float, float], end: tuple[float, floa
 
 
 def plot_solver_compute_pipelines(output_dir: Path) -> list[Path]:
-    figure, axis = plt.subplots(figsize=(8.3, 3.35))
-    axis.set_xlim(0, 10)
-    axis.set_ylim(0, 4.25)
+    figure, axis = plt.subplots(figsize=(7.4, 2.35))
+    axis.set_xlim(0, 12)
+    axis.set_ylim(0, 3.55)
     axis.axis("off")
 
-    axis.text(0.1, 3.30, "WCSPH", ha="left", va="center", fontsize=10)
-    top_nodes = ((1.45, "Grid Build"), (3.55, "Density"), (5.65, "Force"),
-                 (7.75, "Simulate"))
-    for index, (x, label) in enumerate(top_nodes):
-        add_flow_node(axis, (x, 3.30), label, 1.42,
-                      LIGHT_ORANGE if label == "Force" else LIGHT_BLUE)
-        if index:
-            connect_nodes(axis, (top_nodes[index - 1][0] + 0.74, 3.30), (x - 0.74, 3.30))
-
-    axis.text(0.1, 1.35, "PCISPH", ha="left", va="center", fontsize=10)
-    bottom_nodes = (
-        (1.15, "Grid Build"),
-        (2.50, "Init"),
-        (3.75, "Predict"),
-        (5.05, "Density"),
-        (6.45, "Pressure\nCorrection"),
-        (7.85, "Force"),
-        (9.10, "Apply"),
+    rows = (
+        ("WCSPH", 2.56, ("建网格", "密度与压力", "计算受力", "积分与边界")),
+        ("PCISPH", 1.12, ("建网格", "初始密度", "初始化", "预测位置",
+                          "密度与\n压力校正", "更新速度", "提交状态", "阻尼与边界")),
     )
-    widths = (1.10, 0.85, 0.95, 0.95, 1.10, 0.90, 0.85)
-    for index, ((x, label), width) in enumerate(zip(bottom_nodes, widths, strict=True)):
-        loop_node = label in {"Predict", "Density", "Pressure\nCorrection", "Force"}
-        add_flow_node(axis, (x, 1.35), label, width, LIGHT_ORANGE if loop_node else LIGHT_BLUE)
-        if index:
-            previous_x = bottom_nodes[index - 1][0]
-            previous_width = widths[index - 1]
-            connect_nodes(axis, (previous_x + previous_width / 2 + 0.03, 1.35),
-                          (x - width / 2 - 0.03, 1.35))
+    column_spacing = 1.47
+    node_width = 1.22
+    for solver, y, stages in rows:
+        axis.text(0.10, y + 0.47, solver, fontsize=11, weight="bold")
+        for index, stage in enumerate(stages):
+            x = 0.74 + index * column_spacing
+            in_iteration = solver == "PCISPH" and 3 <= index <= 5
+            add_flow_node(axis, (x, y), stage, node_width,
+                          LIGHT_ORANGE if in_iteration else LIGHT_BLUE)
+            if index:
+                connect_nodes(axis, (x - column_spacing + node_width / 2, y),
+                              (x - node_width / 2, y))
 
-    axis.add_patch(
-        FancyArrowPatch(
-            (7.85, 1.10),
-            (3.75, 1.10),
-            connectionstyle="arc3,rad=-0.34",
-            arrowstyle="-|>",
-            mutation_scale=10,
-            linewidth=1.2,
-            color=SERIES_ORANGE,
-        )
+    start = 0.74 + 3 * column_spacing
+    end = 0.74 + 5 * column_spacing
+    axis.plot([end, end, start, start], [0.85, 0.45, 0.45, 0.50],
+              color=SERIES_ORANGE, linewidth=1.25)
+    connect_nodes(axis, (start, 0.45), (start, 0.84), SERIES_ORANGE)
+    axis.text(
+        (start + end) / 2, 0.19, "预测与校正迭代 K 次，复用同一网格",
+        ha="center", va="center", fontsize=10, color=TEXT_COLOR,
     )
-    axis.text(5.80, 0.40, r"预测—校正迭代 $K$ 次", ha="center", fontsize=8,
-              color=SERIES_ORANGE)
-    axis.text(4.60, 2.42, "单次前向求解", ha="center", fontsize=8, color=SERIES_GRAY)
-    axis.add_patch(Rectangle((3.15, 0.82), 5.20, 1.06, fill=False,
-                             edgecolor=SERIES_ORANGE, linewidth=0.8, linestyle="--"))
-    figure.subplots_adjust(left=0.02, right=0.99, bottom=0.03, top=0.98)
+    figure.subplots_adjust(left=0.01, right=0.99, bottom=0.03, top=0.99)
     return save_figure(figure, output_dir, "wcsph_pcisph_compute_pipelines")
 
 
@@ -462,8 +445,16 @@ def plot_particle_lifecycle(output_dir: Path) -> list[Path]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, default=PROJECT_DIR / "generated")
+    parser.add_argument("--solver-pipeline-only", action="store_true")
+    args = parser.parse_args()
     configure_matplotlib()
-    output_dir = PROJECT_DIR / "generated"
+    output_dir = args.output_dir
+    if args.solver_pipeline_only:
+        for path in plot_solver_compute_pipelines(output_dir):
+            print(path.resolve())
+        return 0
     generated: list[Path] = []
     generated.extend(plot_sph_interpolation_neighborhood(output_dir))
     generated.extend(plot_spatial_hash_neighborhood(output_dir))
