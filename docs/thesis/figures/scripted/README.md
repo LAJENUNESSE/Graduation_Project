@@ -35,15 +35,16 @@ PNG 用于预览和 PPT，PDF 为矢量格式，优先用于 LaTeX 论文。
 
 ## 生成正式实验图
 
-正式实验图读取 `benchmark/results/summary.csv` 与 `raw_results.csv`：
+本目录当前的七组基准图使用本地 `benchmark/results/full_arch86/` 批次。由仓库根目录运行：
 
 ```powershell
-cd ../../../../
 uv run --project docs/thesis/figures/scripted python benchmark/plot_results.py `
-  --summary benchmark/results/summary.csv `
-  --raw benchmark/results/raw_results.csv `
+  --summary benchmark/results/full_arch86/summary.csv `
+  --raw benchmark/results/full_arch86/raw_results.csv `
   --output-dir docs/thesis/figures/scripted/generated
 ```
+
+`AAA_建材批发.docx` 的表 6-2、表 6-3 对应 `benchmark/results/run_20260901_000119/`。为该 Word 稿出图时，将两个输入文件都切换到该批次，并指定独立的输出目录。
 
 当前生成GPU计算耗时、加速比、平均密度与相对偏差一致性、双对数规模扩展性、
 CUDA端到端耗时构成、实时帧预算和逐帧耗时分布七组正式实验图。规模扩展图中的
