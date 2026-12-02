@@ -45,13 +45,14 @@ layout(push_constant) uniform PushConstants
 
 #define u_AliveCount         int(pc.u_AliveCountPC)
 #define u_DeltaTime          pc.u_DeltaTimePC
-#define u_UsePredictedPos    int(pc.u_UsePredictedPosPC)
+#define u_WritePredictedPosition int(pc.u_UsePredictedPosPC)
 #else
 layout(std430, binding = 0) buffer ParticlePool  { GPUParticle particles[]; };
 layout(std430, binding = 1) readonly buffer PCISPHBuffer  { PCISPHData  pcisphData[]; };
 layout(std430, binding = 2) readonly buffer AliveList     { uint aliveIndices[];      };
 
 uniform int u_AliveCount;
+uniform int u_WritePredictedPosition;
 #endif
 
 void main()
@@ -62,7 +63,8 @@ void main()
 
     uint myParticleIdx = aliveIndices[gid];
 
-    // 将最终预测速度和预测位置写回粒子
     particles[myParticleIdx].velAndMaxLife.xyz = pcisphData[gid].predictedVelAndDensity.xyz;
-    particles[myParticleIdx].posAndLife.xyz    = pcisphData[gid].predictedPosAndPressure.xyz;
+    // 流体采用预测位置，粒子系统在后续模拟阶段完成位置积分。
+    if (u_WritePredictedPosition != 0)
+        particles[myParticleIdx].posAndLife.xyz = pcisphData[gid].predictedPosAndPressure.xyz;
 }

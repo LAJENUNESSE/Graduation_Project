@@ -803,6 +803,7 @@ namespace Engine
             // Apply: 将最终预测速度写回粒子（每帧都执行）
             m_SPHShaders.PCISPHApply->Bind();
             m_SPHShaders.PCISPHApply->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
+            m_SPHShaders.PCISPHApply->SetInt("u_WritePredictedPosition", 1);
             RenderCommand::DispatchCompute(sphGroups);
             RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
         }
@@ -1706,7 +1707,7 @@ namespace Engine
                 // Apply: bindings 0(P), 1(PCISPH), 2(alive)
                 dispatchSPH(m_VulkanResources->PCISPHApplyPipeline, m_VulkanResources->PCISPHApplyLayout,
                             /*PCISPH=*/true, /*Rigid=*/false, /*MeshSDF=*/false, /*SN=*/false,
-                            /*Grid=*/false, /*UsePred=*/0u, /*cached=*/6);
+                            /*Grid=*/false, /*WritePredictedPosition=*/1u, /*cached=*/6);
             }
             else
             {

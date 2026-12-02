@@ -759,6 +759,11 @@ namespace Engine
         m_Initialized = true;
     }
 
+    static uint32_t ParticleSPHGridSize(uint32_t capacity)
+    {
+        return capacity <= 8000 ? 16 : capacity <= 30000 ? 32 : 64;
+    }
+
     void ParticleSystemGPU::InitSPH(float smoothingRadius)
     {
         if (m_SPHInitialized)
@@ -767,7 +772,7 @@ namespace Engine
         // Grid cell size = smoothing radius：27-cell stencil 覆盖搜索半径 h，
         // 距离过滤保证结果与 2h 版本一致，扫描体积从 (6h)³ 收紧到 (3h)³。
         float    cellSize = smoothingRadius;
-        uint32_t gridSize = (m_MaxParticles <= 8000) ? 16 : (m_MaxParticles <= 30000) ? 32 : 64;
+        uint32_t gridSize = ParticleSPHGridSize(m_MaxParticles);
 
         m_Grid.Init(m_MaxParticles, gridSize, cellSize);
         m_SurfaceNormalBuffer = ShaderStorageBuffer::CreateGPUOnly(m_MaxParticles * sizeof(glm::vec4), 8);
@@ -926,8 +931,8 @@ namespace Engine
                 if (sphEnabled && m_LastAliveCount > 0)
                 {
                     const SPHKernelParams kp       = SPHKernelParams::Compute(emitter.SPH.SmoothingRadius);
-                    const float           cellSize = m_Grid.GetCellSize();
-                    const int             gridSize = static_cast<int>(m_Grid.GetGridSize());
+                    const float           cellSize = emitter.SPH.SmoothingRadius;
+                    const int             gridSize = static_cast<int>(ParticleSPHGridSize(m_MaxParticles));
 
                     CudaInterop::SPHParams sphP{};
                     sphP.smoothingRadius = emitter.SPH.SmoothingRadius;
@@ -978,6 +983,8 @@ namespace Engine
                         ip.rigidBodyCount    = static_cast<int>(rigidBodyCount);
                         ip.usePredictedPos   = 0;
 
+                        // 非压力加速度依赖当前帧密度和表面法线。
+                        CudaInterop::LaunchSPHDensity(m_CudaImpl->SPHCtx, devParticles, sphP, strm, devAliveList);
                         CudaInterop::LaunchPCISPHInit(m_CudaImpl->SPHCtx, devParticles, sphP, strm, devAliveList);
 
                         int iterations = std::clamp(emitter.SPH.PCISPHIterations, 1, 8);
@@ -1252,6 +1259,7 @@ namespace Engine
                     // 所有迭代完成，apply v* → particle.vel
                     m_SPHShaders.PCISPHApply->Bind();
                     m_SPHShaders.PCISPHApply->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
+                    m_SPHShaders.PCISPHApply->SetInt("u_WritePredictedPosition", 0);
                     RenderCommand::DispatchCompute(sphGroups);
                     RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
                 }
