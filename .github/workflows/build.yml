@@ -80,10 +80,15 @@ jobs:
       - name: Install Vulkan SDK
         run: |
           $sdkVersion = "1.4.341.1"
-          $url = "https://sdk.lunarg.com/sdk/download/$sdkVersion/windows/VulkanSDK-$sdkVersion-Installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/vulkan-sdk.exe"
-          Start-Process -FilePath "$env:RUNNER_TEMP/vulkan-sdk.exe" -ArgumentList "/S" -Wait
-          echo "VULKAN_SDK=C:/VulkanSDK/$sdkVersion" >> $env:GITHUB_ENV
+          $url = "https://sdk.lunarg.com/sdk/download/$sdkVersion/windows/vulkan_sdk.exe"
+          $installer = "$env:RUNNER_TEMP/vulkan-sdk.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $process = Start-Process -FilePath $installer -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install", "com.lunarg.vulkan.vma" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Vulkan SDK installer failed with exit code $($process.ExitCode)" }
+          $sdkPath = "C:/VulkanSDK/$sdkVersion"
+          if (-not (Test-Path "$sdkPath/Include/vulkan/vulkan.h")) { throw "Vulkan SDK was not installed at $sdkPath" }
+          if (-not (Test-Path "$sdkPath/Include/vma/vk_mem_alloc.h")) { throw "VMA header was not installed at $sdkPath" }
+          echo "VULKAN_SDK=$sdkPath" >> $env:GITHUB_ENV
 
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1
@@ -108,7 +113,7 @@ jobs:
 
   build-linux:
     name: Linux (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
@@ -116,16 +121,25 @@ jobs:
         include:
           - name: GCC
             sanitize: false
+            cuda: false
             ccache-key: linux-gcc
             vcpkg-cache-key: vcpkg-linux
             cmake-preset: linux-default
             extra-cmake-flags: ''
           - name: GCC + ASAN/UBSAN
             sanitize: true
+            cuda: false
             ccache-key: linux-gcc-sanitize
             vcpkg-cache-key: vcpkg-linux-sanitize
             cmake-preset: linux-sanitize
             extra-cmake-flags: ''
+          - name: GCC + CUDA
+            sanitize: false
+            cuda: true
+            ccache-key: linux-gcc-cuda
+            vcpkg-cache-key: vcpkg-linux-cuda
+            cmake-preset: linux-default
+            extra-cmake-flags: '-DENGINE_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86'
 
     env:
       VCPKG_ROOT: /usr/local/share/vcpkg
@@ -151,6 +165,13 @@ jobs:
             libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev \
             libwayland-dev libxkbcommon-dev \
             nasm autoconf automake libtool pkg-config
+
+      - name: Install CUDA Toolkit
+        if: matrix.cuda
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.1'
+          linux-local-args: '["--toolkit"]'
 
       - name: Bootstrap vcpkg
         run: |
