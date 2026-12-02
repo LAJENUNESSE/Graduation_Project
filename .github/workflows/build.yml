@@ -80,10 +80,14 @@ jobs:
       - name: Install Vulkan SDK
         run: |
           $sdkVersion = "1.4.341.1"
-          $url = "https://sdk.lunarg.com/sdk/download/$sdkVersion/windows/VulkanSDK-$sdkVersion-Installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/vulkan-sdk.exe"
-          Start-Process -FilePath "$env:RUNNER_TEMP/vulkan-sdk.exe" -ArgumentList "/S" -Wait
-          echo "VULKAN_SDK=C:/VulkanSDK/$sdkVersion" >> $env:GITHUB_ENV
+          $url = "https://sdk.lunarg.com/sdk/download/$sdkVersion/windows/vulkan_sdk.exe"
+          $installer = "$env:RUNNER_TEMP/vulkan-sdk.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $process = Start-Process -FilePath $installer -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Vulkan SDK installer failed with exit code $($process.ExitCode)" }
+          $sdkPath = "C:/VulkanSDK/$sdkVersion"
+          if (-not (Test-Path "$sdkPath/Include/vulkan/vulkan.h")) { throw "Vulkan SDK was not installed at $sdkPath" }
+          echo "VULKAN_SDK=$sdkPath" >> $env:GITHUB_ENV
 
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1
@@ -108,7 +112,7 @@ jobs:
 
   build-linux:
     name: Linux (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
