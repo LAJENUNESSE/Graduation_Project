@@ -2,6 +2,7 @@
 
 #include "Core/Application.h"
 #include "Core/Log.h"
+#include "Debug/PerformanceMonitor.h"
 #include "Renderer/FluidSystemGPU.h"
 #include "Renderer/ParticleSystemGPU.h"
 #include "Scene/Components.h"
@@ -40,12 +41,13 @@ namespace Engine
             FluidEmitterComponent emitter{};
             emitter.RigidBodyCoupling = true;
             emitter.MeshSDFCoupling   = true;
-            fluid.SetBenchmarkTimingReadback(true);
+            auto& monitor             = PerformanceMonitor::Get();
+            monitor.SetFluidActive(false);
             fluid.Update(1.0f / 60.0f, glm::vec3(0.0f), emitter, &registry);
             const bool passed =
                 !fluid.IsBackendReady() && fluid.GetActiveBackend() == FluidComputeBackend::CUDA &&
                 fluid.GetBackendFailureReason() == "CUDA fluid path does not implement Mesh SDF coupling" &&
-                !fluid.GetLastTimingSample().Valid;
+                !monitor.IsFluidActive();
             ENGINE_CORE_INFO("[GPU Smoke] 流体严格 CUDA {}，后端={}，原因={}", passed ? "通过" : "失败",
                              FluidSystemGPU::BackendLabel(fluid.GetActiveBackend()), fluid.GetBackendFailureReason());
             return passed ? 0 : 1;
