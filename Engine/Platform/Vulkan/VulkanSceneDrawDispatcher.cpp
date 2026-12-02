@@ -26,32 +26,40 @@ namespace Engine
     {
         // ---- std140 打包结构：与 PBR.glsl Vulkan 分支布局逐字节对齐 ----
 
+        struct CascadeScalarStd140
+        {
+            float Value;
+            float Padding[3];
+        };
+        static_assert(sizeof(CascadeScalarStd140) == 16);
+        static_assert(offsetof(CascadeScalarStd140, Value) == 0);
+
         struct GlobalUboStd140
         {
-            glm::mat4 ViewProjection;               //   0
-            glm::mat4 LightSpaceMatrix;             //  64
-            glm::mat4 ViewMatrix;                   // 128
-            glm::vec3 ViewPos;                      // 192
-            float     _Pad0;                        // 204
-            glm::mat4 CascadeLightSpaceMatrices[4]; // 208
-            // std140 数组 stride=16B：C++ float[4]=16B，各补 48B 到 64B 槽位
-            float   CascadeSplitDepths[4]; // 464
-            float   _Pad1[12];
-            float   CascadeTexelWorldSize[4]; // 528
-            float   _Pad2[12];
-            int32_t NumDirLights; // 592
-            int32_t NumPointLights;
-            int32_t NumSpotLights;
-            int32_t CascadeCount;
-            int32_t ShadowEnabled; // 608
-            int32_t CSMEnabled;
-            int32_t IBLEnabled;
-            int32_t IBLDebugMode;
-            int32_t SSAOEnabled; // 624
-            float   AmbientStrength;
-            float   IBLIntensity;
-            float   ShadowBias; // 636
+            glm::mat4           ViewProjection;               //   0
+            glm::mat4           LightSpaceMatrix;             //  64
+            glm::mat4           ViewMatrix;                   // 128
+            glm::vec3           ViewPos;                      // 192
+            float               _Pad0;                        // 204
+            glm::mat4           CascadeLightSpaceMatrices[4]; // 208
+            CascadeScalarStd140 CascadeSplitDepths[4];        // 464
+            CascadeScalarStd140 CascadeTexelWorldSize[4];     // 528
+            int32_t             NumDirLights;                 // 592
+            int32_t             NumPointLights;
+            int32_t             NumSpotLights;
+            int32_t             CascadeCount;
+            int32_t             ShadowEnabled; // 608
+            int32_t             CSMEnabled;
+            int32_t             IBLEnabled;
+            int32_t             IBLDebugMode;
+            int32_t             SSAOEnabled; // 624
+            float               AmbientStrength;
+            float               IBLIntensity;
+            float               ShadowBias; // 636
         };
+        static_assert(offsetof(GlobalUboStd140, CascadeSplitDepths) == 464);
+        static_assert(offsetof(GlobalUboStd140, CascadeTexelWorldSize) == 528);
+        static_assert(offsetof(GlobalUboStd140, NumDirLights) == 592);
         static_assert(sizeof(GlobalUboStd140) == 640, "GlobalUBO std140 layout mismatch");
 
         struct DirLightStd140
@@ -240,7 +248,7 @@ namespace Engine
 
         // ---- material ring ----
         {
-            const VkDeviceSize totalSize = static_cast<VkDeviceSize>(kMaterialUboSize) * kMaxMaterialAllocsPerFrame;
+            const VkDeviceSize totalSize = static_cast<VkDeviceSize>(kMaterialRingStride) * kMaxMaterialAllocsPerFrame;
 
             VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             bufferInfo.size  = totalSize;
@@ -549,9 +557,10 @@ namespace Engine
             readMat4(("u_CascadeLightSpaceMatrices[" + std::to_string(i) + "]").c_str(),
                      globalData.CascadeLightSpaceMatrices[i]);
             remapDepthToVulkan(globalData.CascadeLightSpaceMatrices[i]);
-            readFloat(("u_CascadeSplitDepths[" + std::to_string(i) + "]").c_str(), globalData.CascadeSplitDepths[i]);
+            readFloat(("u_CascadeSplitDepths[" + std::to_string(i) + "]").c_str(),
+                      globalData.CascadeSplitDepths[i].Value);
             readFloat(("u_CascadeTexelWorldSize[" + std::to_string(i) + "]").c_str(),
-                      globalData.CascadeTexelWorldSize[i]);
+                      globalData.CascadeTexelWorldSize[i].Value);
         }
         readInt("u_NumDirLights", globalData.NumDirLights);
         readInt("u_NumPointLights", globalData.NumPointLights);
