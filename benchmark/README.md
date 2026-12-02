@@ -1,5 +1,33 @@
 # Fluid Compute Benchmark
 
+## GPU 回归冒烟
+
+用 CUDA/OpenGL 互操作可用的设备构建 `vs2022-benchmark`，随后从仓库根目录执行：
+
+```powershell
+$editor = '.\build-benchmark\Editor\RelWithDebInfo\Editor.exe'
+& $editor --gpu-smoke particle-equivalence
+$LASTEXITCODE
+& $editor --gpu-smoke fluid-strict-cuda
+$LASTEXITCODE
+```
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 验证通过 |
+| 1 | 验证失败，包括实际后端与预期不同 |
+| 2 | 参数有误，或构建、设备、驱动或 A/B 配置无法运行测试 |
+
+两个用例均使用 OpenGL 上下文。一次只运行一个用例，并分别查看退出码。`--gpu-smoke` 与 `--scene`、`--vulkan`、`--benchmark-fluid` 互斥。运行粒子用例前清除环境中的 `ENGINE_PARTICLE_AB_FORCE_GL`、`ENGINE_PARTICLE_AB_AUTO_ALTERNATE` 和 `ENGINE_PARTICLE_AB_DISABLE_READBACK`。
+
+- **粒子等价性**覆盖普通粒子、WCSPH 和 PCISPH。每种模式分别用 OpenGL 和 CUDA 运行 60 帧，使用同一组固定的 64 个存活粒子与 `1/60 s` 时间步。对比存活槽位、位置和速度。位置与速度的最大分量差分别不得超过 0.05 m 和 0.5 m/s。
+- **流体严格 CUDA**先在 CUDA 上成功初始化，然后提交包含网格碰撞器的更新。预期因 Mesh SDF 耦合不受支持而明确失败，并保持 CUDA 后端选择。
+
+### 编辑器交互验收
+
+1. 在 OpenGL 和 Vulkan 下分别用 `--scene "assets/scenes/粒子测试.scene"` 打开场景。进程启动前设置 `ENGINE_PARTICLE_COUNTER_DEBUG=1`。选中粒子发射器，把发射速率设为 0、爆发数量设为 128，再单击「触发爆发」。核对画面中出现粒子，且日志只在对应帧出现一次 `emit=128`，后续帧恢复 `emit=0`。
+2. 设置 `ENGINE_VULKAN_VALIDATION=1`，用 `--vulkan --scene "assets/scenes/渲染效果.scene"` 打开场景。依次单击两个可见实体及空白，核对层级面板的选择与清除行为。确认级联阴影已启用，移动相机跨越级联切换距离，检查阴影连续性。保留切换前后的截图和 Vulkan 验证日志。
+
 ## 一键流水线（推荐入口）
 
 `run_pipeline.ps1` 把「构建基准 Editor → 跑矩阵 → 正确性门禁汇总 → 生成论文图表」串成一条命令。改完代码后直接挂上即可，无需手动逐步执行：
