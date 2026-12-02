@@ -12,9 +12,9 @@
 #include "Platform/Vulkan/VulkanDescriptor.h"
 #include "Platform/Vulkan/VulkanGraphicsPipelineBuilder.h"
 #include "Platform/Vulkan/VulkanSceneState.h"
+#include "Platform/Vulkan/VulkanSceneUboPacking.h"
 #include "Platform/Vulkan/VulkanVertexArray.h"
 
-#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <glm/glm.hpp>
@@ -22,137 +22,14 @@
 namespace Engine
 {
 
+    static_assert(sizeof(VulkanSceneUboPacking::GlobalUboStd140) == VulkanSceneDrawDispatcher::kGlobalUboSize);
+    static_assert(sizeof(VulkanSceneUboPacking::LightsUboStd140) == VulkanSceneDrawDispatcher::kLightsUboSize);
+    static_assert(VulkanSceneUboPacking::MaterialPayloadSize == VulkanSceneDrawDispatcher::kMaterialUboSize);
+    static_assert(VulkanSceneUboPacking::MaterialRingStride == VulkanSceneDrawDispatcher::kMaterialRingStride);
+    static_assert(VulkanSceneUboPacking::MaterialRingSlots == VulkanSceneDrawDispatcher::kMaxMaterialAllocsPerFrame);
+
     namespace
     {
-        // ---- std140 打包结构：与 PBR.glsl Vulkan 分支布局逐字节对齐 ----
-
-        struct CascadeScalarStd140
-        {
-            float Value;
-            float Padding[3];
-        };
-        static_assert(sizeof(CascadeScalarStd140) == 16);
-        static_assert(offsetof(CascadeScalarStd140, Value) == 0);
-
-        struct GlobalUboStd140
-        {
-            glm::mat4           ViewProjection;               //   0
-            glm::mat4           LightSpaceMatrix;             //  64
-            glm::mat4           ViewMatrix;                   // 128
-            glm::vec3           ViewPos;                      // 192
-            float               _Pad0;                        // 204
-            glm::mat4           CascadeLightSpaceMatrices[4]; // 208
-            CascadeScalarStd140 CascadeSplitDepths[4];        // 464
-            CascadeScalarStd140 CascadeTexelWorldSize[4];     // 528
-            int32_t             NumDirLights;                 // 592
-            int32_t             NumPointLights;
-            int32_t             NumSpotLights;
-            int32_t             CascadeCount;
-            int32_t             ShadowEnabled; // 608
-            int32_t             CSMEnabled;
-            int32_t             IBLEnabled;
-            int32_t             IBLDebugMode;
-            int32_t             SSAOEnabled; // 624
-            float               AmbientStrength;
-            float               IBLIntensity;
-            float               ShadowBias; // 636
-        };
-        static_assert(offsetof(GlobalUboStd140, CascadeSplitDepths) == 464);
-        static_assert(offsetof(GlobalUboStd140, CascadeTexelWorldSize) == 528);
-        static_assert(offsetof(GlobalUboStd140, NumDirLights) == 592);
-        static_assert(sizeof(GlobalUboStd140) == 640, "GlobalUBO std140 layout mismatch");
-
-        struct DirLightStd140
-        {
-            glm::vec3 Direction;
-            float     _Pad0;
-            glm::vec3 Color;
-            float     Intensity;
-        };
-        static_assert(sizeof(DirLightStd140) == 32, "DirLight std140 size");
-        static_assert(offsetof(DirLightStd140, Direction) == 0 && offsetof(DirLightStd140, Color) == 16 &&
-                          offsetof(DirLightStd140, Intensity) == 28,
-                      "DirLight std140 offsets");
-
-        struct PointLightStd140
-        {
-            glm::vec3 Position;
-            float     _Pad0;
-            glm::vec3 Color;
-            float     Intensity, Constant, Linear, Quadratic;
-            float     _Pad1;
-        };
-        static_assert(sizeof(PointLightStd140) == 48, "PointLight std140 size");
-        static_assert(offsetof(PointLightStd140, Position) == 0 && offsetof(PointLightStd140, Color) == 16 &&
-                          offsetof(PointLightStd140, Intensity) == 28 && offsetof(PointLightStd140, Constant) == 32 &&
-                          offsetof(PointLightStd140, Linear) == 36 && offsetof(PointLightStd140, Quadratic) == 40,
-                      "PointLight std140 offsets");
-
-        struct SpotLightStd140
-        {
-            glm::vec3 Position;
-            float     _Pad0;
-            glm::vec3 Direction;
-            float     _Pad1;
-            glm::vec3 Color;
-            float     Intensity, Constant, Linear, Quadratic, InnerCutoff, OuterCutoff; // @48..72
-            float     _Pad2[3]; // struct 向上取整到 16B 倍数 → 80
-        };
-        static_assert(sizeof(SpotLightStd140) == 80, "SpotLight std140 size");
-        static_assert(offsetof(SpotLightStd140, Position) == 0 && offsetof(SpotLightStd140, Direction) == 16 &&
-                          offsetof(SpotLightStd140, Color) == 32 && offsetof(SpotLightStd140, Intensity) == 44 &&
-                          offsetof(SpotLightStd140, Constant) == 48 && offsetof(SpotLightStd140, Linear) == 52 &&
-                          offsetof(SpotLightStd140, Quadratic) == 56 && offsetof(SpotLightStd140, InnerCutoff) == 60 &&
-                          offsetof(SpotLightStd140, OuterCutoff) == 64,
-                      "SpotLight std140 offsets");
-
-        struct LightsUboStd140
-        {
-            DirLightStd140   DirLights[2];   //   0
-            PointLightStd140 PointLights[8]; //  64
-            SpotLightStd140  SpotLights[4];  // 448
-        };
-        static_assert(sizeof(LightsUboStd140) == 768, "LightsUBO std140 size");
-
-        static_assert(sizeof(GlobalUboStd140) == VulkanSceneDrawDispatcher::kGlobalUboSize,
-                      "GlobalUBO constant does not match its CPU layout");
-        static_assert(sizeof(LightsUboStd140) == VulkanSceneDrawDispatcher::kLightsUboSize,
-                      "LightsUBO constant does not match its CPU layout");
-
-        bool IsFiniteMat4(const glm::mat4& matrix)
-        {
-            for (int column = 0; column < 4; ++column)
-                for (int row = 0; row < 4; ++row)
-                    if (!std::isfinite(matrix[column][row]))
-                        return false;
-            return true;
-        }
-
-        float MaxAbsMat4(const glm::mat4& matrix)
-        {
-            float maxAbs = 0.0f;
-            for (int column = 0; column < 4; ++column)
-                for (int row = 0; row < 4; ++row)
-                    maxAbs = std::max(maxAbs, std::abs(matrix[column][row]));
-            return maxAbs;
-        }
-
-        struct MaterialUboStd140
-        {
-            glm::vec4 Color;      //  0
-            glm::vec2 Tiling;     // 16
-            float     Metallic;   // 24
-            float     Roughness;  // 28
-            int32_t   HasTexture; // 32
-            int32_t   HasNormalMap;
-            int32_t   HasMetallicMap;
-            int32_t   HasRoughnessMap;
-            int32_t   HasAOMap;
-            int32_t   EntityID; // 52
-            int32_t   _Pad[2];  // 56, 60 (std140 block size = 64)
-        };
-        static_assert(sizeof(MaterialUboStd140) == 64, "MaterialUBO std140 size");
-
         // PC 打包不再依赖固定结构：128B 通用块按 shader uniform 名匹配各 mat4/mat3 槽位，
         // 覆盖 PBR / Skybox / 粒子 billboard 三种 PC 布局（见 DispatchDraw 内注释）
 
@@ -248,7 +125,7 @@ namespace Engine
 
         // ---- material ring ----
         {
-            const VkDeviceSize totalSize = static_cast<VkDeviceSize>(kMaterialRingStride) * kMaxMaterialAllocsPerFrame;
+            const VkDeviceSize totalSize = VulkanSceneUboPacking::MaterialRingSize;
 
             VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             bufferInfo.size  = totalSize;
@@ -481,47 +358,6 @@ namespace Engine
         const uint32_t globalOffset = fr.GlobalOffset;
         fr.GlobalOffset += kGlobalRingStride;
 
-        // 每个 draw 使用独立的 CPU 临时结构，避免后续 shader/帧覆盖已录制命令
-        // 所引用的全局 UBO 段。
-        GlobalUboStd140 globalData{};
-        LightsUboStd140 lightsData{};
-
-        const auto& mat4s = shader->GetMat4Uniforms();
-        const auto& vec3s = shader->GetFloat3Uniforms();
-        const auto& ints  = shader->GetIntUniforms();
-        const auto& flts  = shader->GetFloatUniforms();
-
-        auto readMat4 = [&](const char* name, glm::mat4& out)
-        {
-            auto it = mat4s.find(name);
-            if (it != mat4s.end())
-                out = it->second;
-        };
-        auto readVec3 = [&](const char* name, glm::vec3& out)
-        {
-            auto it = vec3s.find(name);
-            if (it != vec3s.end())
-                out = it->second;
-        };
-        auto readInt = [&](const char* name, int32_t& out)
-        {
-            auto it = ints.find(name);
-            if (it != ints.end())
-                out = it->second;
-        };
-        auto readFloat = [&](const char* name, float& out)
-        {
-            auto it = flts.find(name);
-            if (it != flts.end())
-                out = it->second;
-        };
-
-        // ---- globals ----
-        readMat4("u_ViewProjection", globalData.ViewProjection);
-        readMat4("u_LightSpaceMatrix", globalData.LightSpaceMatrix);
-        readMat4("u_ViewMatrix", globalData.ViewMatrix);
-        readVec3("u_ViewPos", globalData.ViewPos);
-
         bool hasGlobalUbo = false;
         for (const auto& binding : shader->GetReflectedBindings())
         {
@@ -532,103 +368,28 @@ namespace Engine
             }
         }
 
-        const auto vpIt = mat4s.find("u_ViewProjection");
-        if (hasGlobalUbo && (vpIt == mat4s.end() || !IsFiniteMat4(globalData.ViewProjection) ||
-                             MaxAbsMat4(globalData.ViewProjection) < 1.0e-6f))
+        const auto packed =
+            VulkanSceneUboPacking::PackGlobals(shader->GetMat4Uniforms(), shader->GetFloat3Uniforms(),
+                                               shader->GetIntUniforms(), shader->GetFloatUniforms(), hasGlobalUbo);
+        const auto& globalData = packed.Global;
+        const auto& lightsData = packed.Lights;
+
+        if (packed.InvalidViewProjection)
         {
             static std::unordered_set<const VulkanShader*> reported;
             if (reported.insert(shader).second)
                 ENGINE_CORE_ERROR("[Vulkan UBO] shader '{}' has an invalid/zero u_ViewProjection before upload",
                                   shader->GetName());
         }
-
-        // GL 惯例投影的 clip z∈[-1,1]，Vulkan 裁剪体积 z∈[0,1]——对 z 行做
-        // z' = 0.5*z + 0.5*w 重映射（列主序：每列的 row2 与 row3 线性组合）。
-        // 只影响 Vulkan 路径；GL 后端读的是同一份 CPU uniform 不经过这里。
-        const auto remapDepthToVulkan = [](glm::mat4& m)
+        if (packed.LightCountsClamped)
         {
-            for (int c = 0; c < 4; ++c)
-                m[c][2] = 0.5f * m[c][2] + 0.5f * m[c][3];
-        };
-        remapDepthToVulkan(globalData.ViewProjection);
-        remapDepthToVulkan(globalData.LightSpaceMatrix);
-        for (int i = 0; i < 4; ++i)
-        {
-            readMat4(("u_CascadeLightSpaceMatrices[" + std::to_string(i) + "]").c_str(),
-                     globalData.CascadeLightSpaceMatrices[i]);
-            remapDepthToVulkan(globalData.CascadeLightSpaceMatrices[i]);
-            readFloat(("u_CascadeSplitDepths[" + std::to_string(i) + "]").c_str(),
-                      globalData.CascadeSplitDepths[i].Value);
-            readFloat(("u_CascadeTexelWorldSize[" + std::to_string(i) + "]").c_str(),
-                      globalData.CascadeTexelWorldSize[i].Value);
-        }
-        readInt("u_NumDirLights", globalData.NumDirLights);
-        readInt("u_NumPointLights", globalData.NumPointLights);
-        readInt("u_NumSpotLights", globalData.NumSpotLights);
-        readInt("u_CascadeCount", globalData.CascadeCount);
-        readInt("u_ShadowEnabled", globalData.ShadowEnabled);
-        readInt("u_CSMEnabled", globalData.CSMEnabled);
-        readInt("u_IBLEnabled", globalData.IBLEnabled);
-        readInt("u_IBLDebugMode", globalData.IBLDebugMode);
-        readInt("u_SSAOEnabled", globalData.SSAOEnabled);
-        readFloat("u_AmbientStrength", globalData.AmbientStrength);
-        readFloat("u_IBLIntensity", globalData.IBLIntensity);
-        readFloat("u_ShadowBias", globalData.ShadowBias);
-
-        if (hasGlobalUbo)
-        {
-            const int32_t originalDirCount   = globalData.NumDirLights;
-            const int32_t originalPointCount = globalData.NumPointLights;
-            const int32_t originalSpotCount  = globalData.NumSpotLights;
-            globalData.NumDirLights          = std::clamp(globalData.NumDirLights, 0, 2);
-            globalData.NumPointLights        = std::clamp(globalData.NumPointLights, 0, 8);
-            globalData.NumSpotLights         = std::clamp(globalData.NumSpotLights, 0, 4);
-            if (originalDirCount != globalData.NumDirLights || originalPointCount != globalData.NumPointLights ||
-                originalSpotCount != globalData.NumSpotLights)
+            static bool reportedCount = false;
+            if (!reportedCount)
             {
-                static bool reportedCount = false;
-                if (!reportedCount)
-                {
-                    reportedCount = true;
-                    ENGINE_CORE_WARN("[Vulkan UBO] clamped light counts to shader capacities: dir={} point={} spot={}",
-                                     globalData.NumDirLights, globalData.NumPointLights, globalData.NumSpotLights);
-                }
+                reportedCount = true;
+                ENGINE_CORE_WARN("[Vulkan UBO] clamped light counts to shader capacities: dir={} point={} spot={}",
+                                 globalData.NumDirLights, globalData.NumPointLights, globalData.NumSpotLights);
             }
-        }
-
-        // ---- lights（std140 结构体数组逐字段提取）----
-        for (int i = 0; i < 2; ++i)
-        {
-            const std::string idx = "[" + std::to_string(i) + "]";
-            auto&             dl  = lightsData.DirLights[i];
-            readVec3(("u_DirLights" + idx + ".direction").c_str(), dl.Direction);
-            readVec3(("u_DirLights" + idx + ".color").c_str(), dl.Color);
-            readFloat(("u_DirLights" + idx + ".intensity").c_str(), dl.Intensity);
-        }
-        for (int i = 0; i < 8; ++i)
-        {
-            const std::string idx = "[" + std::to_string(i) + "]";
-            auto&             pl  = lightsData.PointLights[i];
-            readVec3(("u_PointLights" + idx + ".position").c_str(), pl.Position);
-            readVec3(("u_PointLights" + idx + ".color").c_str(), pl.Color);
-            readFloat(("u_PointLights" + idx + ".intensity").c_str(), pl.Intensity);
-            readFloat(("u_PointLights" + idx + ".constant").c_str(), pl.Constant);
-            readFloat(("u_PointLights" + idx + ".linear").c_str(), pl.Linear);
-            readFloat(("u_PointLights" + idx + ".quadratic").c_str(), pl.Quadratic);
-        }
-        for (int i = 0; i < 4; ++i)
-        {
-            const std::string idx = "[" + std::to_string(i) + "]";
-            auto&             sl  = lightsData.SpotLights[i];
-            readVec3(("u_SpotLights" + idx + ".position").c_str(), sl.Position);
-            readVec3(("u_SpotLights" + idx + ".direction").c_str(), sl.Direction);
-            readVec3(("u_SpotLights" + idx + ".color").c_str(), sl.Color);
-            readFloat(("u_SpotLights" + idx + ".intensity").c_str(), sl.Intensity);
-            readFloat(("u_SpotLights" + idx + ".constant").c_str(), sl.Constant);
-            readFloat(("u_SpotLights" + idx + ".linear").c_str(), sl.Linear);
-            readFloat(("u_SpotLights" + idx + ".quadratic").c_str(), sl.Quadratic);
-            readFloat(("u_SpotLights" + idx + ".innerCutoff").c_str(), sl.InnerCutoff);
-            readFloat(("u_SpotLights" + idx + ".outerCutoff").c_str(), sl.OuterCutoff);
         }
 
         auto* mapped = static_cast<uint8_t*>(fr.GlobalMapped);
@@ -666,7 +427,7 @@ namespace Engine
     uint32_t VulkanSceneDrawDispatcher::PackMaterial(VulkanShader* shader, uint32_t frameIndex)
     {
         FrameResources& fr = m_Frames[frameIndex];
-        if (fr.MaterialOffset + kMaterialRingStride > kMaterialRingStride * kMaxMaterialAllocsPerFrame)
+        if (!VulkanSceneUboPacking::MaterialRingHasSpace(fr.MaterialOffset))
         {
             static bool warnedFull = false;
             if (!warnedFull)
@@ -677,34 +438,11 @@ namespace Engine
             return UINT32_MAX;
         }
 
-        auto* m = reinterpret_cast<MaterialUboStd140*>(static_cast<uint8_t*>(fr.MaterialMapped) + fr.MaterialOffset);
-        *m      = {};
-
-        const auto& vec4s = shader->GetFloat4Uniforms();
-        const auto& vec2s = shader->GetFloat2Uniforms();
-        const auto& flts  = shader->GetFloatUniforms();
-        const auto& ints  = shader->GetIntUniforms();
-
-        if (auto it = vec4s.find("u_Color"); it != vec4s.end())
-            m->Color = it->second;
-        if (auto it = vec2s.find("u_Tiling"); it != vec2s.end())
-            m->Tiling = it->second;
-        if (auto it = flts.find("u_Metallic"); it != flts.end())
-            m->Metallic = it->second;
-        if (auto it = flts.find("u_Roughness"); it != flts.end())
-            m->Roughness = it->second;
-        if (auto it = ints.find("u_HasTexture"); it != ints.end())
-            m->HasTexture = it->second;
-        if (auto it = ints.find("u_HasNormalMap"); it != ints.end())
-            m->HasNormalMap = it->second;
-        if (auto it = ints.find("u_HasMetallicMap"); it != ints.end())
-            m->HasMetallicMap = it->second;
-        if (auto it = ints.find("u_HasRoughnessMap"); it != ints.end())
-            m->HasRoughnessMap = it->second;
-        if (auto it = ints.find("u_HasAOMap"); it != ints.end())
-            m->HasAOMap = it->second;
-        if (auto it = ints.find("u_EntityID"); it != ints.end())
-            m->EntityID = it->second;
+        const auto material =
+            VulkanSceneUboPacking::PackMaterial(shader->GetFloat4Uniforms(), shader->GetFloat2Uniforms(),
+                                                shader->GetFloatUniforms(), shader->GetIntUniforms());
+        auto* mapped = static_cast<uint8_t*>(fr.MaterialMapped);
+        std::memcpy(mapped + fr.MaterialOffset, &material, kMaterialUboSize);
 
         const uint32_t offset = fr.MaterialOffset;
         fr.MaterialOffset += kMaterialRingStride; // 256 对齐（descriptor offset 规范要求）
