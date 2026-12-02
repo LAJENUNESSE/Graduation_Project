@@ -675,22 +675,30 @@ namespace Engine
                 return false;
             };
 
-            if (!writeMat4("u_Transform", 0))
-                if (!writeMat4("u_ViewProjection", 0))
-                    writeMat4("u_View", 0);
-
-            if (auto nmIt = mat3s.find("u_NormalMatrix"); nmIt != mat3s.end())
+            if (shader->GetName() == "Depth")
             {
-                // glm 列主序 mat3 → 3×vec16B 槽位
-                for (int c = 0; c < 3; ++c)
-                {
-                    const glm::vec4 col(nmIt->second[c], 0.0f);
-                    std::memcpy(pcBlock.data() + 64 + c * sizeof(glm::vec4), &col, sizeof(glm::vec4));
-                }
+                writeMat4("u_LightSpaceMatrix", 0);
+                writeMat4("u_Transform", sizeof(glm::mat4));
             }
             else
             {
-                writeMat4("u_Projection", 64);
+                if (!writeMat4("u_Transform", 0))
+                    if (!writeMat4("u_ViewProjection", 0))
+                        writeMat4("u_View", 0);
+
+                if (auto nmIt = mat3s.find("u_NormalMatrix"); nmIt != mat3s.end())
+                {
+                    // glm 列主序 mat3 → 3×vec16B 槽位
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const glm::vec4 col(nmIt->second[c], 0.0f);
+                        std::memcpy(pcBlock.data() + 64 + c * sizeof(glm::vec4), &col, sizeof(glm::vec4));
+                    }
+                }
+                else
+                {
+                    writeMat4("u_Projection", 64);
+                }
             }
 
             for (const auto& range : pcs)

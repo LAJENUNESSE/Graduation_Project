@@ -310,7 +310,12 @@ vec3 FresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness)
 float CalcShadow(vec4 fragPosLightSpace, vec3 normal, vec3 lightDir)
 {
     vec3 projCoords = fragPosLightSpace.xyz / fragPosLightSpace.w;
+#ifdef VULKAN
+    // Vulkan UBO 已将阴影矩阵的深度映射到 [0, 1]。
+    projCoords.xy = projCoords.xy * 0.5 + 0.5;
+#else
     projCoords = projCoords * 0.5 + 0.5;
+#endif
     if (projCoords.z > 1.0) return 0.0;
 
     float slopeFactor = 1.0 - dot(normal, lightDir);
@@ -333,7 +338,12 @@ float CalcCSMShadowForCascade(int cascadeIdx, vec3 fragPos, vec3 normal, vec3 li
 {
     vec4 fragPosLS = u_CascadeLightSpaceMatrices[cascadeIdx] * vec4(fragPos, 1.0);
     vec3 projCoords = fragPosLS.xyz / fragPosLS.w;
+#ifdef VULKAN
+    // Vulkan UBO 已将阴影矩阵的深度映射到 [0, 1]。
+    projCoords.xy = projCoords.xy * 0.5 + 0.5;
+#else
     projCoords = projCoords * 0.5 + 0.5;
+#endif
 
     if (projCoords.z > 1.0) return 0.0;
 
