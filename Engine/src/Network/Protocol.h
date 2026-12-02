@@ -7,6 +7,7 @@
 #include "Core/Base.h"
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
