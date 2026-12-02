@@ -64,6 +64,24 @@ namespace Engine
         uint32_t GetMaxParticles() const { return m_MaxParticles; }
 
     private:
+        void UpdateOpenGL(float                           dt,
+                          float                           clampedDt,
+                          const glm::vec3&                emitterPos,
+                          const ParticleEmitterComponent& emitter,
+                          entt::registry*                 registry,
+                          uint32_t                        emitCount,
+                          bool                            sphEnabled);
+#ifdef ENGINE_ENABLE_CUDA
+        bool TryUpdateCuda(float                           dt,
+                           float                           clampedDt,
+                           const glm::vec3&                emitterPos,
+                           const ParticleEmitterComponent& emitter,
+                           entt::registry*                 registry,
+                           uint32_t                        emitCount,
+                           bool                            sphEnabled);
+#endif
+        void UpdateCounterReadback(bool disableCounterReadback, uint32_t emitCount, bool sphEnabled);
+
         uint32_t m_MaxParticles;
 
         // GPU buffers

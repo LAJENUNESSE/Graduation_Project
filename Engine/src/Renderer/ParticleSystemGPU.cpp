@@ -819,8 +819,6 @@ namespace Engine
         if (m_EquivSmoke.Enabled)
             TickEquivalenceSmoke(forceGL, smokeAdjustedDt, suppressEmit);
 
-        float counterReadbackCpuMs = 0.0f;
-
         const bool sphEnabled = emitter.SPH.Enabled && !m_DisableSPHOnDriver;
         if (emitter.SPH.Enabled && m_DisableSPHOnDriver && !m_SPHDisableLogged)
         {
@@ -855,13 +853,37 @@ namespace Engine
         PerformanceMonitor::Get().GetParticleComputeGPUTimer().Begin();
 
 #ifdef ENGINE_ENABLE_CUDA
+        const bool cudaRan =
+            !forceGL && TryUpdateCuda(dt, clampedDt, emitterPos, emitter, registry, emitCount, sphEnabled);
+        PerformanceMonitor::Get().SetParticleComputeCudaActive(cudaRan);
+        if (!cudaRan)
+#endif
+            UpdateOpenGL(dt, clampedDt, emitterPos, emitter, registry, emitCount, sphEnabled);
+
+        PerformanceMonitor::Get().GetParticleComputeGPUTimer().End();
+
+        UpdateCounterReadback(abConfig.DisableCounterReadback, emitCount, sphEnabled);
+
+        if (m_EquivSmoke.Enabled && m_EquivSmoke.Phase < 2)
+            CaptureEquivalenceFrame();
+    }
+
+#ifdef ENGINE_ENABLE_CUDA
+    bool ParticleSystemGPU::TryUpdateCuda(float                           dt,
+                                          float                           clampedDt,
+                                          const glm::vec3&                emitterPos,
+                                          const ParticleEmitterComponent& emitter,
+                                          entt::registry*                 registry,
+                                          uint32_t                        emitCount,
+                                          bool                            sphEnabled)
+    {
         bool cudaRan = false;
 
         // ---- 全部 4 个 pass 共用单次 Map/Unmap 作用域（emit → SPH → simulate → render args）----
         // 原实现 emit 与 SPH/simulate 各持一对独立 MapAll/UnmapAll，每帧两次 GPU 所有权转移；
         // 同一 stream 内 kernel 天然有序，GL 端仅在 Unmap 之后消费结果，合并语义安全，
         // 且把 WDDM 隐式 barrier 的暴露面减半。
-        if (!forceGL && m_CudaImpl->UseCudaPath && m_CudaImpl->ActiveInteropBackend == InteropBackend::CudaGL &&
+        if (m_CudaImpl->UseCudaPath && m_CudaImpl->ActiveInteropBackend == InteropBackend::CudaGL &&
             !CudaInterop::IsCudaPoisoned())
         {
             if (m_CudaImpl->MapAll())
@@ -1049,345 +1071,332 @@ namespace Engine
             if (ms >= 0.0f)
                 PerformanceMonitor::Get().SetParticleComputeCudaMs(ms);
         }
-        // CUDA Active 标记每帧 set 一次（含 GL fallback 时为 false），避免上一帧 true
-        // 状态在中毒后泄漏给 PerformanceMonitor 显示。
-        PerformanceMonitor::Get().SetParticleComputeCudaActive(cudaRan);
-
-        if (!cudaRan)
+        return cudaRan;
+    }
 #endif
+
+    void ParticleSystemGPU::UpdateOpenGL(float                           dt,
+                                         float                           clampedDt,
+                                         const glm::vec3&                emitterPos,
+                                         const ParticleEmitterComponent& emitter,
+                                         entt::registry*                 registry,
+                                         uint32_t                        emitCount,
+                                         bool                            sphEnabled)
+    {
+        // Bind all buffers
+        m_ParticleBuffer->Bind(0);
+        m_DeadList->Bind(1);
+        m_AliveList->Bind(2);
+        m_CounterBuffer->Bind(3);
+        m_IndirectArgs->Bind(4);
+
+        // ---- Pass 1: Emit ----
+        if (emitCount > 0)
         {
-            // Bind all buffers
-            m_ParticleBuffer->Bind(0);
-            m_DeadList->Bind(1);
-            m_AliveList->Bind(2);
-            m_CounterBuffer->Bind(3);
-            m_IndirectArgs->Bind(4);
+            m_EmitShader->Bind();
+            m_EmitShader->SetFloat3("u_EmitterPos", emitterPos);
+            m_EmitShader->SetFloat3("u_EmitDirection", emitter.EmitDirection);
+            m_EmitShader->SetFloat("u_EmitAngle", glm::radians(emitter.EmitAngle));
 
-            // ---- Pass 1: Emit ----
-            if (emitCount > 0)
+            // Sanitize LifeMin/LifeMax: ensure positive and LifeMin <= LifeMax
+            float safeLifeMin = std::max(emitter.LifeMin, 1e-6f);
+            float safeLifeMax = std::max(emitter.LifeMax, safeLifeMin);
+            m_EmitShader->SetFloat("u_LifeMin", safeLifeMin);
+            m_EmitShader->SetFloat("u_LifeMax", safeLifeMax);
+            m_EmitShader->SetFloat("u_SpeedMin", emitter.SpeedMin);
+            m_EmitShader->SetFloat("u_SpeedMax", emitter.SpeedMax);
+            m_EmitShader->SetFloat("u_SizeStart", emitter.SizeStart);
+            m_EmitShader->SetFloat("u_SizeEnd", emitter.SizeEnd);
+            m_EmitShader->SetFloat4("u_StartColor", emitter.ColorStart);
+            m_EmitShader->SetFloat4("u_EndColor", emitter.ColorEnd);
+            m_EmitShader->SetInt("u_MaxParticles", static_cast<int>(m_MaxParticles));
+
+            // Time-based seed for RNG
+            m_TotalTime += dt;
+            m_EmitShader->SetFloat("u_Time", m_TotalTime);
+
+            uint32_t groups = (emitCount + 63) / 64;
+            RenderCommand::DispatchCompute(groups);
+            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+        }
+
+        // ---- Pass 1.5: Compact alive/dead lists (fresh for SPH) ----
+        // emit 后立即重建 alive list，确保 SPH 看到新生粒子
+        if (sphEnabled)
+        {
+            CounterData zero{};
+            m_CounterBuffer->SetData(&zero, sizeof(CounterData), 0);
+            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+
+            m_CompactShader->Bind();
+            m_CompactShader->SetInt("u_MaxParticles", static_cast<int>(m_MaxParticles));
+            uint32_t compactGroups = (m_MaxParticles + 255) / 256;
+            RenderCommand::DispatchCompute(compactGroups);
+            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+
+            // 不做同步回读（glGetBufferSubData 会导致 ~28ms GPU pipeline stall）。
+            // 使用上一帧异步回读的 m_LastAliveCount，1 帧延迟对 SPH dispatch 可接受。
+        }
+
+        // ---- SPH passes (only when SPHEnabled) ----
+        if (sphEnabled)
+        {
+            // Lazy-init spatial hash grid
+            if (!m_SPHInitialized)
+                InitSPH(emitter.SPH.SmoothingRadius);
+
+            // compact 已重建 alive list，m_LastAliveCount 是当前帧精确值
+            if (m_LastAliveCount > 0)
             {
-                m_EmitShader->Bind();
-                m_EmitShader->SetFloat3("u_EmitterPos", emitterPos);
-                m_EmitShader->SetFloat3("u_EmitDirection", emitter.EmitDirection);
-                m_EmitShader->SetFloat("u_EmitAngle", glm::radians(emitter.EmitAngle));
+                float cellSize = m_Grid.GetCellSize();
+                int   gridSize = static_cast<int>(m_Grid.GetGridSize());
 
-                // Sanitize LifeMin/LifeMax: ensure positive and LifeMin <= LifeMax
-                float safeLifeMin = std::max(emitter.LifeMin, 1e-6f);
-                float safeLifeMax = std::max(emitter.LifeMax, safeLifeMin);
-                m_EmitShader->SetFloat("u_LifeMin", safeLifeMin);
-                m_EmitShader->SetFloat("u_LifeMax", safeLifeMax);
-                m_EmitShader->SetFloat("u_SpeedMin", emitter.SpeedMin);
-                m_EmitShader->SetFloat("u_SpeedMax", emitter.SpeedMax);
-                m_EmitShader->SetFloat("u_SizeStart", emitter.SizeStart);
-                m_EmitShader->SetFloat("u_SizeEnd", emitter.SizeEnd);
-                m_EmitShader->SetFloat4("u_StartColor", emitter.ColorStart);
-                m_EmitShader->SetFloat4("u_EndColor", emitter.ColorEnd);
-                m_EmitShader->SetInt("u_MaxParticles", static_cast<int>(m_MaxParticles));
+                // CPU 侧预计算 SPH kernel 常量（避免 GPU 每粒子每邻居重复计算）
+                SPHKernelParams kp = SPHKernelParams::Compute(emitter.SPH.SmoothingRadius);
 
-                // Time-based seed for RNG
-                m_TotalTime += dt;
-                m_EmitShader->SetFloat("u_Time", m_TotalTime);
+                // Pass 2a: Build Spatial Hash Grid
+                m_Grid.Build(m_LastAliveCount);
 
-                uint32_t groups = (emitCount + 63) / 64;
-                RenderCommand::DispatchCompute(groups);
+                // Pass 2b: SPH Density
+                m_SurfaceNormalBuffer->Bind(8);
+                m_SPHShaders.DensityShader->Bind();
+                m_SPHShaders.DensityShader->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
+                m_SPHShaders.DensityShader->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
+                m_SPHShaders.DensityShader->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
+                m_SPHShaders.DensityShader->SetFloat("u_RestDensity", emitter.SPH.RestDensity);
+                m_SPHShaders.DensityShader->SetFloat("u_GasConstant", emitter.SPH.GasConstant);
+                m_SPHShaders.DensityShader->SetInt("u_GridSize", gridSize);
+                m_SPHShaders.DensityShader->SetFloat("u_CellSize", cellSize);
+                m_SPHShaders.DensityShader->SetFloat("u_Poly6Coeff", kp.poly6Coeff);
+                m_SPHShaders.DensityShader->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
+
+                uint32_t sphGroups = (m_LastAliveCount + 255) / 256;
+                m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 0);
+                RenderCommand::DispatchCompute(sphGroups);
                 RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-            }
-
-            // ---- Pass 1.5: Compact alive/dead lists (fresh for SPH) ----
-            // emit 后立即重建 alive list，确保 SPH 看到新生粒子
-            if (sphEnabled)
-            {
-                CounterData zero{};
-                m_CounterBuffer->SetData(&zero, sizeof(CounterData), 0);
-                RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-
-                m_CompactShader->Bind();
-                m_CompactShader->SetInt("u_MaxParticles", static_cast<int>(m_MaxParticles));
-                uint32_t compactGroups = (m_MaxParticles + 255) / 256;
-                RenderCommand::DispatchCompute(compactGroups);
-                RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-
-                // 不做同步回读（glGetBufferSubData 会导致 ~28ms GPU pipeline stall）。
-                // 使用上一帧异步回读的 m_LastAliveCount，1 帧延迟对 SPH dispatch 可接受。
-            }
-
-            // ---- SPH passes (only when SPHEnabled) ----
-            if (sphEnabled)
-            {
-                // Lazy-init spatial hash grid
-                if (!m_SPHInitialized)
-                    InitSPH(emitter.SPH.SmoothingRadius);
-
-                // compact 已重建 alive list，m_LastAliveCount 是当前帧精确值
-                if (m_LastAliveCount > 0)
+                if (emitter.SPH.SurfaceTension > 0.0f)
                 {
-                    float cellSize = m_Grid.GetCellSize();
-                    int   gridSize = static_cast<int>(m_Grid.GetGridSize());
-
-                    // CPU 侧预计算 SPH kernel 常量（避免 GPU 每粒子每邻居重复计算）
-                    SPHKernelParams kp = SPHKernelParams::Compute(emitter.SPH.SmoothingRadius);
-
-                    // Pass 2a: Build Spatial Hash Grid
-                    m_Grid.Build(m_LastAliveCount);
-
-                    // Pass 2b: SPH Density
-                    m_SurfaceNormalBuffer->Bind(8);
-                    m_SPHShaders.DensityShader->Bind();
-                    m_SPHShaders.DensityShader->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
-                    m_SPHShaders.DensityShader->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
-                    m_SPHShaders.DensityShader->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
-                    m_SPHShaders.DensityShader->SetFloat("u_RestDensity", emitter.SPH.RestDensity);
-                    m_SPHShaders.DensityShader->SetFloat("u_GasConstant", emitter.SPH.GasConstant);
-                    m_SPHShaders.DensityShader->SetInt("u_GridSize", gridSize);
-                    m_SPHShaders.DensityShader->SetFloat("u_CellSize", cellSize);
-                    m_SPHShaders.DensityShader->SetFloat("u_Poly6Coeff", kp.poly6Coeff);
-                    m_SPHShaders.DensityShader->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
-
-                    uint32_t sphGroups = (m_LastAliveCount + 255) / 256;
-                    m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 0);
+                    m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 1);
                     RenderCommand::DispatchCompute(sphGroups);
                     RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-                    if (emitter.SPH.SurfaceTension > 0.0f)
+                }
+
+                if (emitter.SPH.PCISPHEnabled)
+                {
+                    // ---- PCISPH 路径 ----
+                    InitPCISPH();
+
+                    uint32_t rigidBodyCount = 0;
+                    if (emitter.SPH.RigidBodyCoupling && registry)
                     {
-                        m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 1);
-                        RenderCommand::DispatchCompute(sphGroups);
-                        RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+                        InitRigidBodyBuffer();
+                        rigidBodyCount = UploadRigidBodiesToBuffer(registry, m_RigidBodyBuffer, MAX_RIGID_BODIES,
+                                                                   RigidBodyUploadFilter::RequireRigidBodyComponent);
                     }
 
-                    if (emitter.SPH.PCISPHEnabled)
+                    m_PCISPHBuffer->Bind(1);
+                    if (m_RigidBodyBuffer)
+                        m_RigidBodyBuffer->Bind(3);
+
+                    // PCISPH Init
+                    m_SPHShaders.PCISPHInit->Bind();
+                    m_SPHShaders.PCISPHInit->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
+                    m_SPHShaders.PCISPHInit->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
+                    m_SPHShaders.PCISPHInit->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
+                    m_SPHShaders.PCISPHInit->SetFloat("u_Viscosity", emitter.SPH.Viscosity);
+                    m_SPHShaders.PCISPHInit->SetFloat("u_DeltaTime", clampedDt);
+                    m_SPHShaders.PCISPHInit->SetInt("u_GridSize", gridSize);
+                    m_SPHShaders.PCISPHInit->SetFloat("u_CellSize", cellSize);
+                    m_SPHShaders.PCISPHInit->SetFloat3("u_Gravity", emitter.Gravity);
+                    m_SPHShaders.PCISPHInit->SetFloat("u_SurfaceTension", emitter.SPH.SurfaceTension);
+                    m_SPHShaders.PCISPHInit->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
+                    RenderCommand::DispatchCompute(sphGroups);
+                    RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+
+                    // 循环前一次性设置所有三个 shader 的 uniform（跨 glUseProgram 保持）
+                    int iterations = std::clamp(emitter.SPH.PCISPHIterations, 1, 8);
+
+                    m_SPHShaders.PCISPHPredict->Bind();
+                    m_SPHShaders.PCISPHPredict->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
+                    m_SPHShaders.PCISPHPredict->SetFloat("u_DeltaTime", clampedDt);
+
+                    m_SPHShaders.PCISPHDensity->Bind();
+                    m_SPHShaders.PCISPHDensity->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
+                    m_SPHShaders.PCISPHDensity->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
+                    m_SPHShaders.PCISPHDensity->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
+                    m_SPHShaders.PCISPHDensity->SetFloat("u_RestDensity", emitter.SPH.RestDensity);
+                    m_SPHShaders.PCISPHDensity->SetFloat(
+                        "u_PCISPHDelta",
+                        SPHKernelMath::ComputePCISPHDelta(emitter.SPH.SmoothingRadius, emitter.SPH.ParticleMass,
+                                                          emitter.SPH.RestDensity, clampedDt));
+                    m_SPHShaders.PCISPHDensity->SetInt("u_GridSize", gridSize);
+                    m_SPHShaders.PCISPHDensity->SetFloat("u_CellSize", cellSize);
+                    m_SPHShaders.PCISPHDensity->SetFloat("u_Poly6Coeff", kp.poly6Coeff);
+
+                    m_SPHShaders.PCISPHForce->Bind();
+                    m_SPHShaders.PCISPHForce->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
+                    m_SPHShaders.PCISPHForce->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
+                    m_SPHShaders.PCISPHForce->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
+                    m_SPHShaders.PCISPHForce->SetFloat("u_DeltaTime", clampedDt);
+                    m_SPHShaders.PCISPHForce->SetInt("u_GridSize", gridSize);
+                    m_SPHShaders.PCISPHForce->SetFloat("u_CellSize", cellSize);
+                    m_SPHShaders.PCISPHForce->SetInt("u_RigidBodyCount", static_cast<int>(rigidBodyCount));
+                    m_SPHShaders.PCISPHForce->SetFloat("u_BoundaryStiffness", emitter.SPH.BoundaryStiffness);
+                    m_SPHShaders.PCISPHForce->SetFloat("u_BoundaryDamping", emitter.SPH.BoundaryDamping);
+                    m_SPHShaders.PCISPHForce->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
+                    m_SPHShaders.PCISPHForce->SetFloat("u_WarmupTime", SPH_WARMUP_TIME);
+
+                    // 单帧内完成所有 PCISPH 迭代（与 FluidSystemGPU 一致）
+                    // 所有迭代复用初始 grid（性能优化：省去迭代 1+ 的网格重建开销）
+                    for (int iter = 0; iter < iterations; iter++)
                     {
-                        // ---- PCISPH 路径 ----
-                        InitPCISPH();
-
-                        uint32_t rigidBodyCount = 0;
-                        if (emitter.SPH.RigidBodyCoupling && registry)
-                        {
-                            InitRigidBodyBuffer();
-                            rigidBodyCount =
-                                UploadRigidBodiesToBuffer(registry, m_RigidBodyBuffer, MAX_RIGID_BODIES,
-                                                          RigidBodyUploadFilter::RequireRigidBodyComponent);
-                        }
-
-                        m_PCISPHBuffer->Bind(1);
-                        if (m_RigidBodyBuffer)
-                            m_RigidBodyBuffer->Bind(3);
-
-                        // PCISPH Init
-                        m_SPHShaders.PCISPHInit->Bind();
-                        m_SPHShaders.PCISPHInit->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
-                        m_SPHShaders.PCISPHInit->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
-                        m_SPHShaders.PCISPHInit->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
-                        m_SPHShaders.PCISPHInit->SetFloat("u_Viscosity", emitter.SPH.Viscosity);
-                        m_SPHShaders.PCISPHInit->SetFloat("u_DeltaTime", clampedDt);
-                        m_SPHShaders.PCISPHInit->SetInt("u_GridSize", gridSize);
-                        m_SPHShaders.PCISPHInit->SetFloat("u_CellSize", cellSize);
-                        m_SPHShaders.PCISPHInit->SetFloat3("u_Gravity", emitter.Gravity);
-                        m_SPHShaders.PCISPHInit->SetFloat("u_SurfaceTension", emitter.SPH.SurfaceTension);
-                        m_SPHShaders.PCISPHInit->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
+                        m_SPHShaders.PCISPHPredict->Bind();
                         RenderCommand::DispatchCompute(sphGroups);
                         RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-
-                        // 循环前一次性设置所有三个 shader 的 uniform（跨 glUseProgram 保持）
-                        int iterations = std::clamp(emitter.SPH.PCISPHIterations, 1, 8);
-
-                        m_SPHShaders.PCISPHPredict->Bind();
-                        m_SPHShaders.PCISPHPredict->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
-                        m_SPHShaders.PCISPHPredict->SetFloat("u_DeltaTime", clampedDt);
 
                         m_SPHShaders.PCISPHDensity->Bind();
-                        m_SPHShaders.PCISPHDensity->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
-                        m_SPHShaders.PCISPHDensity->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
-                        m_SPHShaders.PCISPHDensity->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
-                        m_SPHShaders.PCISPHDensity->SetFloat("u_RestDensity", emitter.SPH.RestDensity);
-                        m_SPHShaders.PCISPHDensity->SetFloat(
-                            "u_PCISPHDelta",
-                            SPHKernelMath::ComputePCISPHDelta(emitter.SPH.SmoothingRadius, emitter.SPH.ParticleMass,
-                                                              emitter.SPH.RestDensity, clampedDt));
-                        m_SPHShaders.PCISPHDensity->SetInt("u_GridSize", gridSize);
-                        m_SPHShaders.PCISPHDensity->SetFloat("u_CellSize", cellSize);
-                        m_SPHShaders.PCISPHDensity->SetFloat("u_Poly6Coeff", kp.poly6Coeff);
+                        RenderCommand::DispatchCompute(sphGroups);
+                        RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
 
                         m_SPHShaders.PCISPHForce->Bind();
-                        m_SPHShaders.PCISPHForce->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
-                        m_SPHShaders.PCISPHForce->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
-                        m_SPHShaders.PCISPHForce->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
-                        m_SPHShaders.PCISPHForce->SetFloat("u_DeltaTime", clampedDt);
-                        m_SPHShaders.PCISPHForce->SetInt("u_GridSize", gridSize);
-                        m_SPHShaders.PCISPHForce->SetFloat("u_CellSize", cellSize);
-                        m_SPHShaders.PCISPHForce->SetInt("u_RigidBodyCount", static_cast<int>(rigidBodyCount));
-                        m_SPHShaders.PCISPHForce->SetFloat("u_BoundaryStiffness", emitter.SPH.BoundaryStiffness);
-                        m_SPHShaders.PCISPHForce->SetFloat("u_BoundaryDamping", emitter.SPH.BoundaryDamping);
-                        m_SPHShaders.PCISPHForce->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
-                        m_SPHShaders.PCISPHForce->SetFloat("u_WarmupTime", SPH_WARMUP_TIME);
-
-                        // 单帧内完成所有 PCISPH 迭代（与 FluidSystemGPU 一致）
-                        // 所有迭代复用初始 grid（性能优化：省去迭代 1+ 的网格重建开销）
-                        for (int iter = 0; iter < iterations; iter++)
-                        {
-                            m_SPHShaders.PCISPHPredict->Bind();
-                            RenderCommand::DispatchCompute(sphGroups);
-                            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-
-                            m_SPHShaders.PCISPHDensity->Bind();
-                            RenderCommand::DispatchCompute(sphGroups);
-                            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-
-                            m_SPHShaders.PCISPHForce->Bind();
-                            RenderCommand::DispatchCompute(sphGroups);
-                            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-                        }
-
-                        // 所有迭代完成，apply v* → particle.vel
-                        m_SPHShaders.PCISPHApply->Bind();
-                        m_SPHShaders.PCISPHApply->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
                         RenderCommand::DispatchCompute(sphGroups);
                         RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
                     }
-                    else
-                    {
-                        // ---- 现有 WCSPH 路径: SPH Force ----
-                        m_WCSPHResultBuffer->Bind(9);
-                        m_SPHShaders.ForceShader->Bind();
-                        m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 0);
-                        m_SPHShaders.ForceShader->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
-                        m_SPHShaders.ForceShader->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
-                        m_SPHShaders.ForceShader->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
-                        m_SPHShaders.ForceShader->SetFloat("u_Viscosity", emitter.SPH.Viscosity);
-                        m_SPHShaders.ForceShader->SetFloat("u_DeltaTime", clampedDt);
-                        m_SPHShaders.ForceShader->SetInt("u_GridSize", gridSize);
-                        m_SPHShaders.ForceShader->SetFloat("u_CellSize", cellSize);
-                        // 表面张力 + 刚体耦合 uniform
-                        m_SPHShaders.ForceShader->SetFloat("u_SurfaceTension", emitter.SPH.SurfaceTension);
-                        m_SPHShaders.ForceShader->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
-                        m_SPHShaders.ForceShader->SetFloat("u_WarmupTime", SPH_WARMUP_TIME);
 
-                        uint32_t rigidBodyCount = 0;
-                        if (emitter.SPH.RigidBodyCoupling && registry)
-                        {
-                            InitRigidBodyBuffer();
-                            rigidBodyCount =
-                                UploadRigidBodiesToBuffer(registry, m_RigidBodyBuffer, MAX_RIGID_BODIES,
-                                                          RigidBodyUploadFilter::RequireRigidBodyComponent);
-                            m_RigidBodyBuffer->Bind(3);
-                        }
-                        m_SPHShaders.ForceShader->SetInt("u_MeshSDFCount", 0);
-                        m_SPHShaders.ForceShader->SetInt("u_RigidBodyCount", static_cast<int>(rigidBodyCount));
-                        m_SPHShaders.ForceShader->SetFloat("u_BoundaryStiffness", emitter.SPH.BoundaryStiffness);
-                        m_SPHShaders.ForceShader->SetFloat("u_BoundaryDamping", emitter.SPH.BoundaryDamping);
-
-                        RenderCommand::DispatchCompute(sphGroups);
-                        RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-                        m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 1);
-                        RenderCommand::DispatchCompute(sphGroups);
-                        RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-                    }
+                    // 所有迭代完成，apply v* → particle.vel
+                    m_SPHShaders.PCISPHApply->Bind();
+                    m_SPHShaders.PCISPHApply->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
+                    RenderCommand::DispatchCompute(sphGroups);
+                    RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
                 }
-
-                // Rebind DeadList(1), CounterBuffer(3), IndirectArgs(4) — Grid/PCISPH passes
-                // temporarily used these binding slots.
-                m_DeadList->Bind(1);
-                m_CounterBuffer->Bind(3);
-                m_IndirectArgs->Bind(4);
-            }
-
-            // ---- Pass 3: Simulate (gravity + damping + alive/dead management) ----
-            // simulate 遍历全池处理 lifetime，dispatch 全部 workgroup
-            if (m_LastAliveCount > 0 || emitCount > 0)
-            {
-                // PCISPH handles gravity internally, so pass zero gravity to simulate pass
-                glm::vec3 simGravity = (sphEnabled && emitter.SPH.PCISPHEnabled) ? glm::vec3(0.0f) : emitter.Gravity;
-                float     simulateDt = std::min(dt, 0.05f);
-                m_SimulateShader->Bind();
-                m_SimulateShader->SetFloat("u_DeltaTime", simulateDt);
-                m_SimulateShader->SetFloat3("u_Gravity", simGravity);
-                m_SimulateShader->SetFloat("u_Damping", emitter.Damping);
-                m_SimulateShader->SetInt("u_MaxParticles", static_cast<int>(m_MaxParticles));
-
-                uint32_t simGroups = (m_MaxParticles + 255) / 256;
-                RenderCommand::DispatchCompute(simGroups);
-                RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
-            }
-
-            // ---- Pass 4: Render Args ----
-            m_RenderArgsShader->Bind();
-            RenderCommand::DispatchCompute(1);
-            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage | BarrierBit::Command);
-
-        } // end if (!cudaRan) — CUDA path skips all GL compute above
-
-        PerformanceMonitor::Get().GetParticleComputeGPUTimer().End();
-
-        // ---- 异步回读：用于 simulate 按存活数 dispatch + SPH + direct-draw ----
-        {
-            if (abConfig.DisableCounterReadback)
-            {
-                m_Readback->Reset();
-                counterReadbackCpuMs = 0.0f;
-            }
-            else
-            {
-                const auto readbackStart = std::chrono::high_resolution_clock::now();
-
-                // Collect previous frame's result (non-blocking)
-                if (m_Readback->IsPending() && m_Readback->IsReady())
+                else
                 {
-                    CounterData counters{};
-                    m_Readback->GetData(&counters, sizeof(CounterData));
+                    // ---- 现有 WCSPH 路径: SPH Force ----
+                    m_WCSPHResultBuffer->Bind(9);
+                    m_SPHShaders.ForceShader->Bind();
+                    m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 0);
+                    m_SPHShaders.ForceShader->SetInt("u_AliveCount", static_cast<int>(m_LastAliveCount));
+                    m_SPHShaders.ForceShader->SetFloat("u_SmoothingRadius", emitter.SPH.SmoothingRadius);
+                    m_SPHShaders.ForceShader->SetFloat("u_ParticleMass", emitter.SPH.ParticleMass);
+                    m_SPHShaders.ForceShader->SetFloat("u_Viscosity", emitter.SPH.Viscosity);
+                    m_SPHShaders.ForceShader->SetFloat("u_DeltaTime", clampedDt);
+                    m_SPHShaders.ForceShader->SetInt("u_GridSize", gridSize);
+                    m_SPHShaders.ForceShader->SetFloat("u_CellSize", cellSize);
+                    // 表面张力 + 刚体耦合 uniform
+                    m_SPHShaders.ForceShader->SetFloat("u_SurfaceTension", emitter.SPH.SurfaceTension);
+                    m_SPHShaders.ForceShader->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
+                    m_SPHShaders.ForceShader->SetFloat("u_WarmupTime", SPH_WARMUP_TIME);
 
-                    CounterData sanitized = counters;
-                    bool        corrected = false;
-
-                    if (sanitized.deadCount > m_MaxParticles)
+                    uint32_t rigidBodyCount = 0;
+                    if (emitter.SPH.RigidBodyCoupling && registry)
                     {
-                        sanitized.deadCount = m_MaxParticles;
-                        corrected           = true;
+                        InitRigidBodyBuffer();
+                        rigidBodyCount = UploadRigidBodiesToBuffer(registry, m_RigidBodyBuffer, MAX_RIGID_BODIES,
+                                                                   RigidBodyUploadFilter::RequireRigidBodyComponent);
+                        m_RigidBodyBuffer->Bind(3);
                     }
-                    if (sanitized.aliveCount > m_MaxParticles)
-                    {
-                        sanitized.aliveCount = m_MaxParticles;
-                        corrected            = true;
-                    }
+                    m_SPHShaders.ForceShader->SetInt("u_MeshSDFCount", 0);
+                    m_SPHShaders.ForceShader->SetInt("u_RigidBodyCount", static_cast<int>(rigidBodyCount));
+                    m_SPHShaders.ForceShader->SetFloat("u_BoundaryStiffness", emitter.SPH.BoundaryStiffness);
+                    m_SPHShaders.ForceShader->SetFloat("u_BoundaryDamping", emitter.SPH.BoundaryDamping);
 
-                    if (corrected)
-                    {
-                        ENGINE_WARN("[Particle] Counter overflow detected (dead={0}, alive={1}, max={2}); clamping to "
-                                    "safe range.",
-                                    counters.deadCount, counters.aliveCount, m_MaxParticles);
-                        m_CounterBuffer->SetData(&sanitized, sizeof(CounterData), 0);
-                    }
-
-                    m_LastAliveCount = sanitized.aliveCount;
-
-                    if (!m_UseIndirectDraw)
-                        m_AliveCountForDirectDraw = sanitized.aliveCount;
-
-                    if (CounterDebugEnabled())
-                    {
-                        CounterData probe{};
-                        m_CounterBuffer->GetData(&probe, sizeof(CounterData));
-                        LogCounterDebug("GL", 0, emitCount, m_LastAliveCount, sphEnabled, probe, true, counters,
-                                        corrected);
-                    }
+                    RenderCommand::DispatchCompute(sphGroups);
+                    RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+                    m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 1);
+                    RenderCommand::DispatchCompute(sphGroups);
+                    RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
                 }
-                else if (CounterDebugEnabled())
+            }
+
+            // Rebind DeadList(1), CounterBuffer(3), IndirectArgs(4) — Grid/PCISPH passes
+            // temporarily used these binding slots.
+            m_DeadList->Bind(1);
+            m_CounterBuffer->Bind(3);
+            m_IndirectArgs->Bind(4);
+        }
+
+        // ---- Pass 3: Simulate (gravity + damping + alive/dead management) ----
+        // simulate 遍历全池处理 lifetime，dispatch 全部 workgroup
+        if (m_LastAliveCount > 0 || emitCount > 0)
+        {
+            // PCISPH handles gravity internally, so pass zero gravity to simulate pass
+            glm::vec3 simGravity = (sphEnabled && emitter.SPH.PCISPHEnabled) ? glm::vec3(0.0f) : emitter.Gravity;
+            float     simulateDt = std::min(dt, 0.05f);
+            m_SimulateShader->Bind();
+            m_SimulateShader->SetFloat("u_DeltaTime", simulateDt);
+            m_SimulateShader->SetFloat3("u_Gravity", simGravity);
+            m_SimulateShader->SetFloat("u_Damping", emitter.Damping);
+            m_SimulateShader->SetInt("u_MaxParticles", static_cast<int>(m_MaxParticles));
+
+            uint32_t simGroups = (m_MaxParticles + 255) / 256;
+            RenderCommand::DispatchCompute(simGroups);
+            RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
+        }
+
+        // ---- Pass 4: Render Args ----
+        m_RenderArgsShader->Bind();
+        RenderCommand::DispatchCompute(1);
+        RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage | BarrierBit::Command);
+    }
+
+    void ParticleSystemGPU::UpdateCounterReadback(bool disableCounterReadback, uint32_t emitCount, bool sphEnabled)
+    {
+        if (disableCounterReadback)
+        {
+            m_Readback->Reset();
+        }
+        else
+        {
+            // Collect previous frame's result (non-blocking)
+            if (m_Readback->IsPending() && m_Readback->IsReady())
+            {
+                CounterData counters{};
+                m_Readback->GetData(&counters, sizeof(CounterData));
+
+                CounterData sanitized = counters;
+                bool        corrected = false;
+
+                if (sanitized.deadCount > m_MaxParticles)
+                {
+                    sanitized.deadCount = m_MaxParticles;
+                    corrected           = true;
+                }
+                if (sanitized.aliveCount > m_MaxParticles)
+                {
+                    sanitized.aliveCount = m_MaxParticles;
+                    corrected            = true;
+                }
+
+                if (corrected)
+                {
+                    ENGINE_WARN("[Particle] Counter overflow detected (dead={0}, alive={1}, max={2}); clamping to "
+                                "safe range.",
+                                counters.deadCount, counters.aliveCount, m_MaxParticles);
+                    m_CounterBuffer->SetData(&sanitized, sizeof(CounterData), 0);
+                }
+
+                m_LastAliveCount = sanitized.aliveCount;
+
+                if (!m_UseIndirectDraw)
+                    m_AliveCountForDirectDraw = sanitized.aliveCount;
+
+                if (CounterDebugEnabled())
                 {
                     CounterData probe{};
                     m_CounterBuffer->GetData(&probe, sizeof(CounterData));
-                    LogCounterDebug("GL", 0, emitCount, m_LastAliveCount, sphEnabled, probe, false, CounterData{},
-                                    false);
+                    LogCounterDebug("GL", 0, emitCount, m_LastAliveCount, sphEnabled, probe, true, counters, corrected);
                 }
-
-                // Initiate this frame's async copy
-                m_Readback->CopyFrom(m_CounterBuffer, sizeof(CounterData));
-
-                counterReadbackCpuMs =
-                    std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - readbackStart)
-                        .count();
             }
-        }
+            else if (CounterDebugEnabled())
+            {
+                CounterData probe{};
+                m_CounterBuffer->GetData(&probe, sizeof(CounterData));
+                LogCounterDebug("GL", 0, emitCount, m_LastAliveCount, sphEnabled, probe, false, CounterData{}, false);
+            }
 
-        if (m_EquivSmoke.Enabled && m_EquivSmoke.Phase < 2)
-            CaptureEquivalenceFrame();
+            // Initiate this frame's async copy
+            m_Readback->CopyFrom(m_CounterBuffer, sizeof(CounterData));
+        }
     }
 
     // ======================================================================
