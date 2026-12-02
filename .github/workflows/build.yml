@@ -121,16 +121,25 @@ jobs:
         include:
           - name: GCC
             sanitize: false
+            cuda: false
             ccache-key: linux-gcc
             vcpkg-cache-key: vcpkg-linux
             cmake-preset: linux-default
             extra-cmake-flags: ''
           - name: GCC + ASAN/UBSAN
             sanitize: true
+            cuda: false
             ccache-key: linux-gcc-sanitize
             vcpkg-cache-key: vcpkg-linux-sanitize
             cmake-preset: linux-sanitize
             extra-cmake-flags: ''
+          - name: GCC + CUDA
+            sanitize: false
+            cuda: true
+            ccache-key: linux-gcc-cuda
+            vcpkg-cache-key: vcpkg-linux-cuda
+            cmake-preset: linux-default
+            extra-cmake-flags: '-DENGINE_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86'
 
     env:
       VCPKG_ROOT: /usr/local/share/vcpkg
@@ -156,6 +165,13 @@ jobs:
             libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev \
             libwayland-dev libxkbcommon-dev \
             nasm autoconf automake libtool pkg-config
+
+      - name: Install CUDA Toolkit
+        if: matrix.cuda
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.1'
+          linux-local-args: '["--toolkit"]'
 
       - name: Bootstrap vcpkg
         run: |
