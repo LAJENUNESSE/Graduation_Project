@@ -1,10 +1,13 @@
+#include "Benchmark/GpuSmokeLayer.h"
 #include "Benchmark/FluidBenchmarkLayer.h"
 #include "EditorLayer.h"
 #include "Engine.h"
 
 #include "Core/FluidBenchmarkConfig.h"
 
+#define ENGINE_VALIDATE_STARTUP_ARGUMENTS Engine::GpuSmokeLayer::ParseArguments
 #include "Core/EntryPoint.h"
+#undef ENGINE_VALIDATE_STARTUP_ARGUMENTS
 
 namespace Engine
 {
@@ -14,6 +17,12 @@ namespace Engine
     public:
         EditorApplication()
         {
+            if (GpuSmokeLayer::IsRequested())
+            {
+                PushLayer(CreateScope<GpuSmokeLayer>());
+                return;
+            }
+
             if (FluidBenchmarkConfig::Get().Enabled)
             {
                 PushLayer(CreateScope<FluidBenchmarkLayer>());

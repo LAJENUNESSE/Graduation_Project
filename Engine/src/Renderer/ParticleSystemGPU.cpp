@@ -811,14 +811,6 @@ namespace Engine
         TickParticleAutoAlternateIfNeeded();
         const ABConfigSnapshot abConfig = GetABConfigSnapshot();
 
-        // ---- 跨后端等价性冒烟自检（ENGINE_PARTICLE_EQUIV_SMOKE=1）----
-        // 覆盖后端选择、固定 dt、禁发射；详见 EquivalenceSmoke 注释
-        bool  forceGL         = abConfig.ForceGL;
-        bool  suppressEmit    = false;
-        float smokeAdjustedDt = std::min(dt, 0.05f);
-        if (m_EquivSmoke.Enabled)
-            TickEquivalenceSmoke(forceGL, smokeAdjustedDt, suppressEmit);
-
         const bool sphEnabled = emitter.SPH.Enabled && !m_DisableSPHOnDriver;
         if (emitter.SPH.Enabled && m_DisableSPHOnDriver && !m_SPHDisableLogged)
         {
@@ -831,17 +823,14 @@ namespace Engine
         m_CounterBuffer->SetData(&zero, sizeof(uint32_t), 4); // aliveCount = 0
 
         // Compute how many particles to emit (clamp dt to prevent first-frame spike)
-        float clampedDt = smokeAdjustedDt;
-        if (!suppressEmit)
-        {
-            m_EmitAccumulator += emitter.EmitRate * clampedDt;
-        }
+        const float clampedDt = std::min(dt, 0.05f);
+        m_EmitAccumulator += emitter.EmitRate * clampedDt;
         uint32_t emitCount = static_cast<uint32_t>(m_EmitAccumulator);
         m_EmitAccumulator -= static_cast<float>(emitCount);
 
         // Add burst (user-triggered + collision-triggered)
         int totalBurst = emitter.PendingBurst + emitter.CollisionBurstCount;
-        if (totalBurst > 0 && !suppressEmit)
+        if (totalBurst > 0)
             emitCount += static_cast<uint32_t>(totalBurst);
 
         // Clamp to MaxParticles — prevent shader atomic underflow
@@ -854,7 +843,7 @@ namespace Engine
 
 #ifdef ENGINE_ENABLE_CUDA
         const bool cudaRan =
-            !forceGL && TryUpdateCuda(dt, clampedDt, emitterPos, emitter, registry, emitCount, sphEnabled);
+            !abConfig.ForceGL && TryUpdateCuda(dt, clampedDt, emitterPos, emitter, registry, emitCount, sphEnabled);
         PerformanceMonitor::Get().SetParticleComputeCudaActive(cudaRan);
         if (!cudaRan)
 #endif
@@ -863,9 +852,6 @@ namespace Engine
         PerformanceMonitor::Get().GetParticleComputeGPUTimer().End();
 
         UpdateCounterReadback(abConfig.DisableCounterReadback, emitCount, sphEnabled);
-
-        if (m_EquivSmoke.Enabled && m_EquivSmoke.Phase < 2)
-            CaptureEquivalenceFrame();
     }
 
 #ifdef ENGINE_ENABLE_CUDA
@@ -1399,120 +1385,122 @@ namespace Engine
         }
     }
 
-    // ======================================================================
-    // 跨后端等价性冒烟自检（ENGINE_PARTICLE_EQUIV_SMOKE=1 启用，仅调试）
-    //
-    // Phase 0：强制 GL、固定 dt、禁发射跑 FramesPerPass 帧，帧末快照全池；
-    // Phase 1：恢复初始态后切 CUDA 重跑同样帧数并快照；随后对比两份终态。
-    // compact/散射的原子操作使邻居遍历顺序逐帧不定，浮点求和非结合，
-    // 逐位一致不可达——按最大位置/速度偏差容差判定结构性分歧（如 alive-list
-    // 误索引、边界力语义差异会在数十帧内放大出 O(1) 级偏差）。
-    // ======================================================================
-    void ParticleSystemGPU::TickEquivalenceSmoke(bool& forceGL, float& dt, bool& suppressEmit)
+    int ParticleSystemGPU::RunEquivalenceSmoke()
     {
 #ifndef ENGINE_ENABLE_CUDA
-        (void)forceGL;
-        (void)dt;
-        (void)suppressEmit;
-        m_EquivSmoke.Phase   = 2;
-        m_EquivSmoke.Enabled = false;
+        ENGINE_CORE_ERROR("[GPU Smoke] 当前构建未启用 CUDA");
+        return 2;
 #else
-        if (m_EquivSmoke.Phase >= 2)
-            return;
+        constexpr uint32_t capacity  = 256;
+        constexpr uint32_t liveCount = 64;
+        constexpr int      frames    = 60;
+        constexpr float    dt        = 1.0f / 60.0f;
+        using ParticleState          = std::array<GPUParticleData, capacity>;
 
-        if (!m_EquivSmoke.Initialized)
+        ParticleState                              initial{};
+        std::array<uint32_t, capacity>             alive{};
+        std::array<uint32_t, capacity - liveCount> dead{};
+        for (uint32_t i = 0; i < liveCount; ++i)
         {
-            if (!(m_CudaImpl->UseCudaPath && m_CudaImpl->ActiveInteropBackend == InteropBackend::CudaGL &&
-                  !CudaInterop::IsCudaPoisoned()))
+            const glm::vec3 cell(i % 4, (i / 4) % 4, i / 16);
+            initial[i].posAndLife    = glm::vec4((cell - 1.5f) * 0.08f, 4.0f);
+            initial[i].velAndMaxLife = glm::vec4(0.02f * (cell.z - 1.5f), 0.0f, 0.0f, 4.0f);
+            alive[i]                 = i;
+        }
+        for (uint32_t i = liveCount; i < capacity; ++i)
+            dead[i - liveCount] = i;
+
+        bool passed = true;
+        for (const std::string_view solver : {"normal", "wcsph", "pcisph"})
+        {
+            ParticleEmitterComponent emitter{};
+            emitter.EmitRate              = 0;
+            emitter.Gravity               = {0.0f, -0.1f, 0.0f};
+            emitter.SPH.Enabled           = solver != "normal";
+            emitter.SPH.PCISPHEnabled     = solver == "pcisph";
+            emitter.SPH.SmoothingRadius   = 0.1f;
+            emitter.SPH.PCISPHIterations  = 3;
+            emitter.SPH.RigidBodyCoupling = false;
+
+            ParticleState gl{};
+            ParticleState cuda{};
+            for (const bool useCuda : {false, true})
             {
-                ENGINE_WARN("[Particle][Equiv] CUDA 后端不可用，冒烟自检跳过。");
-                m_EquivSmoke.Phase   = 2;
-                m_EquivSmoke.Enabled = false;
-                return;
+                ParticleSystemGPU particles(capacity);
+                particles.Init();
+                if (!particles.m_CudaImpl->UseCudaPath || CudaInterop::IsCudaPoisoned())
+                {
+                    ENGINE_CORE_ERROR("[GPU Smoke] CUDA/OpenGL 粒子互操作不可用");
+                    return 2;
+                }
+                if (emitter.SPH.Enabled && particles.m_DisableSPHOnDriver)
+                {
+                    ENGINE_CORE_ERROR("[GPU Smoke] 当前驱动禁用了粒子 SPH");
+                    return 2;
+                }
+
+                SetABConfigFromUI(!useCuda, false);
+                const auto config = GetABConfigSnapshot();
+                if (config.ForceGL == useCuda || config.DisableCounterReadback)
+                {
+                    ENGINE_CORE_ERROR("[GPU Smoke] A/B 环境变量阻止后端选择或回读");
+                    return 2;
+                }
+
+                const CounterData counters{capacity - liveCount, liveCount, 0, 0};
+                particles.m_ParticleBuffer->SetData(initial.data(), sizeof(initial));
+                particles.m_AliveList->SetData(alive.data(), sizeof(alive));
+                particles.m_DeadList->SetData(dead.data(), sizeof(dead));
+                particles.m_CounterBuffer->SetData(&counters, sizeof(counters));
+                particles.m_LastAliveCount = liveCount;
+
+                for (int frame = 0; frame < frames; ++frame)
+                {
+                    particles.Update(dt, glm::vec3(0.0f), emitter);
+                    if (PerformanceMonitor::Get().IsParticleComputeCudaActive() != useCuda)
+                    {
+                        ENGINE_CORE_ERROR("[GPU Smoke] {} 第 {} 帧后端不符，预期 {}", solver, frame + 1,
+                                          useCuda ? "CUDA" : "OpenGL");
+                        return 1;
+                    }
+                }
+                RenderCommand::WaitIdle();
+                auto& output = useCuda ? cuda : gl;
+                particles.m_ParticleBuffer->GetData(output.data(), sizeof(output));
+                ENGINE_CORE_INFO("[GPU Smoke] {} 完成 {} 帧 {}", solver, frames, useCuda ? "CUDA" : "OpenGL");
             }
 
-            // 保存初始全池状态（WaitIdle + 全量同步回读，仅调试路径可接受）
-            RenderCommand::WaitIdle();
-            m_EquivSmoke.InitialState.resize(m_MaxParticles * sizeof(GPUParticleData));
-            m_ParticleBuffer->GetData(m_EquivSmoke.InitialState.data(),
-                                      static_cast<uint32_t>(m_EquivSmoke.InitialState.size()));
-            m_EquivSmoke.Initialized = true;
-            m_EquivSmoke.Phase       = 0;
-            m_EquivSmoke.FrameIndex  = 0;
-            ENGINE_CORE_INFO("[Particle][Equiv] 冒烟自检启动：GL/CUDA 各 {0} 帧，固定 dt={1}",
-                             m_EquivSmoke.FramesPerPass, m_EquivSmoke.FixedDt);
+            const auto finite = [](const glm::vec4& v)
+            { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w); };
+            float    maxPosition   = 0.0f;
+            float    maxVelocity   = 0.0f;
+            uint32_t aliveMismatch = 0;
+            uint32_t nonFinite     = 0;
+            for (uint32_t i = 0; i < capacity; ++i)
+            {
+                if (!finite(gl[i].posAndLife) || !finite(cuda[i].posAndLife) || !finite(gl[i].velAndMaxLife) ||
+                    !finite(cuda[i].velAndMaxLife))
+                {
+                    ++nonFinite;
+                    continue;
+                }
+                const bool glAlive   = gl[i].posAndLife.w > 0.0f;
+                const bool cudaAlive = cuda[i].posAndLife.w > 0.0f;
+                if (glAlive != (i < liveCount) || cudaAlive != (i < liveCount))
+                    ++aliveMismatch;
+                if (!glAlive || !cudaAlive)
+                    continue;
+                maxPosition =
+                    std::max(maxPosition, glm::compMax(glm::abs(glm::vec3(gl[i].posAndLife - cuda[i].posAndLife))));
+                maxVelocity = std::max(maxVelocity,
+                                       glm::compMax(glm::abs(glm::vec3(gl[i].velAndMaxLife - cuda[i].velAndMaxLife))));
+            }
+            const bool match = aliveMismatch == 0 && nonFinite == 0 && maxPosition <= 0.05f && maxVelocity <= 0.5f;
+            ENGINE_CORE_INFO("[GPU Smoke] {} {}，最大位置差={} m，速度差={} m/s，存活异常={}，非有限值={}", solver,
+                             match ? "通过" : "失败", maxPosition, maxVelocity, aliveMismatch, nonFinite);
+            passed = passed && match;
         }
-
-        forceGL      = (m_EquivSmoke.Phase == 0);
-        dt           = m_EquivSmoke.FixedDt;
-        suppressEmit = true;
-#endif
-    }
-
-    void ParticleSystemGPU::CaptureEquivalenceFrame()
-    {
-#ifndef ENGINE_ENABLE_CUDA
-        return;
-#else
-        if (++m_EquivSmoke.FrameIndex < m_EquivSmoke.FramesPerPass)
-            return;
-        m_EquivSmoke.FrameIndex = 0;
-
-        const uint32_t       stateBytes = m_MaxParticles * sizeof(GPUParticleData);
-        std::vector<uint8_t> snap(stateBytes);
-        RenderCommand::WaitIdle();
-        m_ParticleBuffer->GetData(snap.data(), stateBytes);
-
-        if (m_EquivSmoke.Phase == 0)
-        {
-            m_EquivSmoke.FinalGl = std::move(snap);
-            m_EquivSmoke.Phase   = 1;
-
-            // 恢复初始态，Phase 1 起强制走 CUDA
-            RenderCommand::WaitIdle();
-            m_ParticleBuffer->SetData(m_EquivSmoke.InitialState.data(), stateBytes);
-            m_LastAliveCount = m_MaxParticles;
-            ENGINE_CORE_INFO("[Particle][Equiv] GL 采集完成，恢复初始态切换 CUDA。");
-            return;
-        }
-
-        // Phase 1 完成：对比两份终态
-        m_EquivSmoke.FinalCuda = std::move(snap);
-        m_EquivSmoke.Phase     = 2;
-        m_EquivSmoke.Enabled   = false;
-
-        const auto* glState       = reinterpret_cast<const GPUParticleData*>(m_EquivSmoke.FinalGl.data());
-        const auto* cudaState     = reinterpret_cast<const GPUParticleData*>(m_EquivSmoke.FinalCuda.data());
-        double      maxPosDelta   = 0.0;
-        double      maxVelDelta   = 0.0;
-        int         aliveMismatch = 0;
-        for (uint32_t idx = 0; idx < m_MaxParticles; ++idx)
-        {
-            const glm::vec3 posDelta =
-                glm::abs(glm::vec3(glState[idx].posAndLife) - glm::vec3(cudaState[idx].posAndLife));
-            const glm::vec3 velDelta =
-                glm::abs(glm::vec3(glState[idx].velAndMaxLife) - glm::vec3(cudaState[idx].velAndMaxLife));
-            maxPosDelta = glm::max(maxPosDelta, static_cast<double>(glm::compMax(posDelta)));
-            maxVelDelta = glm::max(maxVelDelta, static_cast<double>(glm::compMax(velDelta)));
-            if ((glState[idx].posAndLife.w > 0.0f) != (cudaState[idx].posAndLife.w > 0.0f))
-                ++aliveMismatch;
-        }
-
-        // 容差按"结构性分歧会在数十帧内放大出 O(1) 偏差"设定；混沌系统长跑
-        // 的浮点噪声预期远低于此。阈值仅告警用，不做硬失败。
-        constexpr double kPosTolerance = 0.05; // 米（h=0.1 的一半）
-        constexpr double kVelTolerance = 0.5;  // 米/秒
-        const bool       pass = maxPosDelta <= kPosTolerance && maxVelDelta <= kVelTolerance && aliveMismatch == 0;
-
-        if (pass)
-            ENGINE_CORE_INFO("[Particle][Equiv] 冒烟自检通过：max|Δpos|={0:.4f} m, max|Δvel|={1:.4f} m/s, "
-                             "存活分歧={2}（{3} 帧后）",
-                             maxPosDelta, maxVelDelta, aliveMismatch, m_EquivSmoke.FramesPerPass);
-        else
-            ENGINE_CORE_WARN("[Particle][Equiv] 冒烟自检发现分歧：max|Δpos|={0:.4f} m (阈值 {1:.3f}), "
-                             "max|Δvel|={2:.4f} m/s (阈值 {3:.3f}), 存活分歧={4}——存在跨后端语义差异，"
-                             "请检查 CUDA 与 GL 的 pass 实现",
-                             maxPosDelta, kPosTolerance, maxVelDelta, kVelTolerance, aliveMismatch);
+        return passed ? 0 : 1;
 #endif
     }
 

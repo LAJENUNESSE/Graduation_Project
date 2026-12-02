@@ -63,6 +63,11 @@ int main(int argc, char** argv)
     Engine::CrashHandler::Install();
     ENGINE_CORE_INFO("Initialized Log!");
 
+#ifdef ENGINE_VALIDATE_STARTUP_ARGUMENTS
+    if (!ENGINE_VALIDATE_STARTUP_ARGUMENTS(argc, argv))
+        return 2;
+#endif
+
     std::string benchmarkError;
     if (!Engine::FluidBenchmarkConfig::Initialize(argc, argv, benchmarkError))
     {
