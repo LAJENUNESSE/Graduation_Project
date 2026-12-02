@@ -89,6 +89,12 @@ namespace Engine
         static const char* BackendLabel(FluidComputeBackend backend);
 
     private:
+        void UpdateOpenGL(float                        clampedDt,
+                          const glm::vec3&             emitterPos,
+                          const FluidEmitterComponent& emitter,
+                          entt::registry*              registry,
+                          const SPHKernelParams&       kp);
+
         uint32_t                 m_ParticleCount;
         FluidComputeBackend      m_RequestedBackend = FluidComputeBackend::Automatic;
         FluidComputeBackend      m_ActiveBackend    = FluidComputeBackend::Automatic;

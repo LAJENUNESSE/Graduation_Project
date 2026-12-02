@@ -613,7 +613,15 @@ namespace Engine
         PerformanceMonitor::Get().SetFluidComputeCudaActive(false);
 #endif
 
-        // ---- GL Compute 路径 ----
+        UpdateOpenGL(clampedDt, emitterPos, emitter, registry, kp);
+    }
+
+    void FluidSystemGPU::UpdateOpenGL(float                        clampedDt,
+                                      const glm::vec3&             emitterPos,
+                                      const FluidEmitterComponent& emitter,
+                                      entt::registry*              registry,
+                                      const SPHKernelParams&       kp)
+    {
         PerformanceMonitor::Get().GetFluidComputeGPUTimer().Begin();
 
         // Bind particle + alive list
