@@ -13,3 +13,4 @@
 | 阅读引擎教材 | [教材大纲](../book/OUTLINE.md)、[教材编写指南](../book/WRITER_GUIDE.md) |
 | 查阅设计背景与项目历史 | [架构决策](decisions/README.md)、[Vulkan 迁移路线图](vulkan-migration-roadmap.md)、[Vulkan 迁移记录](vulkan-migration/SPEC.md)、[AI 辅助开发档案](ai-dev-history/README.md) |
 | 查阅早期测试引入记录 | [首批测试的 PR 说明](archive/unit-test-bootstrap-pr.md) |
+| 查阅学校论文模板与表格 | [学校模板归档](archive/thesis-templates/) |

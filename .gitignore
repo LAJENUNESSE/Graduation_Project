@@ -69,6 +69,7 @@ docs/*
 !docs/README.md
 !docs/archive/
 !docs/archive/unit-test-bootstrap-pr.md
+!docs/archive/thesis-templates/
 !docs/lua-script-editor-completion-plan-b.md
 !docs/sph-fluid-paper-reference.md
 !docs/vulkan-migration-roadmap.md
