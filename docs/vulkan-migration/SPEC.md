@@ -1,9 +1,7 @@
 # Vulkan 后端迁移 · SPEC
 
-> **作用**：本文件是 Vulkan 迁移分支的**事实源**。新 session 进入此分支时，第一动作是 `read SPEC.md`，无需翻 git log 拼凑进度。
-> **分支**：`feature/vulkan-drawindexed`（= main + Phase 8.2 全量实现 + 运行期稳定性修复，2026-08-29）
-> **配套路线图**：[../vulkan-migration-roadmap.md](../vulkan-migration-roadmap.md)（阶段定义与验收标准，长期不变）
-> **更新规则**：完成一个 phase 子项立即把 `- [ ]` 改成 `- [x]`；做出非显而易见的选择立即记到 "关键决策"。
+> 本文保留 `feature/vulkan-drawindexed` 等迁移分支的实现进度、验证结果和设计决策。各节中的待办、分支合并事项和检查清单反映记录时的状态。
+> Vulkan 后端已进入主分支。构建与功能覆盖见 [使用指南](README.md)，原始阶段定义与验收标准见 [迁移路线图](../vulkan-migration-roadmap.md)。
 
 ---
 

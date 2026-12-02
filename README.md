@@ -2,6 +2,9 @@
 
 基于 C++20 / OpenGL 4.3 的 3D 游戏引擎与可视化编辑器，支持可选 Vulkan 渲染后端、CUDA 粒子/流体加速，以及服务器权威的局域网双玩家同步演示。
 
+- [构建与运行](#build)
+- [项目文档索引](docs/README.md)
+
 ## Features
 
 ### 渲染
@@ -136,10 +139,7 @@ cmake --build build --target Editor
 
 ### Vulkan 后端（可选）
 
-项目提供 `vs2022-vulkan` CMake preset，启用 `ENGINE_ENABLE_VULKAN=ON`：
-- 运行时通过 `Editor.exe --vulkan` 切换
-- 不指定参数 → 继续使用 OpenGL 路径
-- 详见 `docs/vulkan-migration/SPEC.md`
+使用 `vs2022-vulkan` 预设构建编辑器后，通过 `Editor.exe --vulkan` 启动 Vulkan 后端。编辑器默认使用 OpenGL。构建命令、SDK 组件和功能覆盖见 [Vulkan 后端使用指南](docs/vulkan-migration/README.md)。
 
 ### CUDA 路径说明（可选）
 
@@ -167,25 +167,14 @@ cmake --build build-benchmark --config RelWithDebInfo --target Editor
 
 ### 单元测试与网络同步
 
-```bash
-# Windows：构建并运行 GoogleTest 单元测试
-cmake --build build --config RelWithDebInfo --target EngineTests
-ctest --test-dir build -C RelWithDebInfo --output-on-failure
+Windows 和 Linux 的单元测试命令见 [测试指南](docs/TEST_GUIDE.md)。网络同步服务器可单独构建并启动：
 
-# Linux：多配置参数无需指定
-cmake --build build --target EngineTests
-ctest --test-dir build --output-on-failure
-```
-
-首次构建测试目标时，CMake 会通过 FetchContent 下载 GoogleTest。网络同步服务器可单独构建并启动：
-
-```bash
-# Windows
-cmake --build build --config RelWithDebInfo --target Server
+```powershell
+& "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe" --build build --config RelWithDebInfo --target Server
 ./build/Server/RelWithDebInfo/Server.exe --scene assets/scenes/network-demo.scene
 ```
 
-随后在 Editor 菜单中选择“网络 → 连接服务器...”。协议冒烟测试、多终端演示及当前限制见 `docs/server/testing.md` 和 `docs/server/architecture.md`。
+随后在 Editor 菜单中选择“网络 → 连接服务器...”。多终端操作见 [网络同步测试指南](docs/server/testing.md)，同步机制与限制见 [服务器架构](docs/server/architecture.md)。
 
 ### Remotion 视频工程
 

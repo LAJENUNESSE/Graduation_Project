@@ -1,5 +1,7 @@
 # 补充测试用例与说明文档 - Pull Request
 
+> 本文记录首批资源管理单元测试的引入过程。当前的构建和运行步骤见 [测试指南](../TEST_GUIDE.md)。
+
 ## 1. 本次实际修改了哪些文件
 - **`.gitignore`**：添加了对 `docs/` 目录下 Markdown 文件的追踪权限。
 - **`tests/CMakeLists.txt`**：引入 FetchContent 下载 GoogleTest 测试框架，通过独立 CMake 工程的方式将测试源码纳入构建，包含 `TestAssetHandle.cpp` 和 `TestSlotMap.cpp` 编译目标。
