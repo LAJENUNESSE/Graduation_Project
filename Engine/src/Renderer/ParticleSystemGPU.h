@@ -136,6 +136,8 @@ namespace Engine
 
         // 上一帧的活跃粒子数（用于 SPH dispatch）
         uint32_t m_LastAliveCount = 0;
+        // 跳过 dispatch 的帧会清零 aliveCount，判断池中是否仍有粒子应使用空闲槽数量。
+        uint32_t m_LastDeadCount;
 
         // 异步回读（避免同步阻塞）
         Ref<GPUAsyncReadback> m_Readback;

@@ -536,7 +536,7 @@ namespace Engine
 #endif
 
     ParticleSystemGPU::ParticleSystemGPU(uint32_t maxParticles)
-        : m_MaxParticles(maxParticles), m_CudaImpl(CreateScope<CudaImpl>())
+        : m_MaxParticles(maxParticles), m_LastDeadCount(maxParticles), m_CudaImpl(CreateScope<CudaImpl>())
     {
     }
 
@@ -1311,7 +1311,7 @@ namespace Engine
 
         // ---- Pass 3: Simulate (gravity + damping + alive/dead management) ----
         // simulate 遍历全池处理 lifetime，dispatch 全部 workgroup
-        if (m_LastAliveCount > 0 || emitCount > 0)
+        if (m_LastDeadCount < m_MaxParticles || emitCount > 0)
         {
             // PCISPH handles gravity internally, so pass zero gravity to simulate pass
             glm::vec3 simGravity = (sphEnabled && emitter.SPH.PCISPHEnabled) ? glm::vec3(0.0f) : emitter.Gravity;
@@ -1370,6 +1370,7 @@ namespace Engine
                 }
 
                 m_LastAliveCount = sanitized.aliveCount;
+                m_LastDeadCount  = sanitized.deadCount;
 
                 if (!m_UseIndirectDraw)
                     m_AliveCountForDirectDraw = sanitized.aliveCount;
@@ -1461,6 +1462,7 @@ namespace Engine
                 particles.m_DeadList->SetData(dead.data(), sizeof(dead));
                 particles.m_CounterBuffer->SetData(&counters, sizeof(counters));
                 particles.m_LastAliveCount = liveCount;
+                particles.m_LastDeadCount  = capacity - liveCount;
 
                 for (int frame = 0; frame < frames; ++frame)
                 {
@@ -2004,7 +2006,7 @@ namespace Engine
         // ============================================================
         // Pass 3: Simulate (gravity + damping + alive/dead management)
         // ============================================================
-        if (m_LastAliveCount > 0 || emitCount > 0)
+        if (m_LastDeadCount < m_MaxParticles || emitCount > 0)
         {
             // SPH 路径 simulate 重力保持非零（粒子 SPH 不用 PCISPH-style 零重力 — 粒子 SPH force shader 不叠重力）
             glm::vec3 simGravity = emitter.Gravity;
@@ -2111,6 +2113,7 @@ namespace Engine
                 }
 
                 m_LastAliveCount = sanitized.aliveCount;
+                m_LastDeadCount  = sanitized.deadCount;
 
                 if (!m_UseIndirectDraw)
                     m_AliveCountForDirectDraw = sanitized.aliveCount;
