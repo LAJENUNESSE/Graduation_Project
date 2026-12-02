@@ -83,10 +83,11 @@ jobs:
           $url = "https://sdk.lunarg.com/sdk/download/$sdkVersion/windows/vulkan_sdk.exe"
           $installer = "$env:RUNNER_TEMP/vulkan-sdk.exe"
           Invoke-WebRequest -Uri $url -OutFile $installer
-          $process = Start-Process -FilePath $installer -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -PassThru
+          $process = Start-Process -FilePath $installer -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install", "com.lunarg.vulkan.vma" -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Vulkan SDK installer failed with exit code $($process.ExitCode)" }
           $sdkPath = "C:/VulkanSDK/$sdkVersion"
           if (-not (Test-Path "$sdkPath/Include/vulkan/vulkan.h")) { throw "Vulkan SDK was not installed at $sdkPath" }
+          if (-not (Test-Path "$sdkPath/Include/vma/vk_mem_alloc.h")) { throw "VMA header was not installed at $sdkPath" }
           echo "VULKAN_SDK=$sdkPath" >> $env:GITHUB_ENV
 
       - name: Setup ccache
