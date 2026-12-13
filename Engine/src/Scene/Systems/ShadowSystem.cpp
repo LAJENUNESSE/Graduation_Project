@@ -169,7 +169,7 @@ namespace Engine
 
         // 适当扩展 Z 范围以包含在视锥外但能投射阴影的物体
         float zExtend = (maxZ - minZ) * 1.5f;
-        minZ -= zExtend;
+        maxZ += zExtend; // 光源位于视图正 Z 方向，向光源扩展投影范围
 
         // 输出每 texel 覆盖的世界空间尺寸（用于着色器 bias 缩放）
         if (outTexelWorldSize)
@@ -178,7 +178,7 @@ namespace Engine
             *outTexelWorldSize = orthoExtent / static_cast<float>(m_Settings.MapResolution);
         }
 
-        glm::mat4 lightProj = glm::ortho(minX, maxX, minY, maxY, minZ, maxZ);
+        glm::mat4 lightProj = glm::ortho(minX, maxX, minY, maxY, -maxZ, -minZ);
         return lightProj * lightView;
     }
 

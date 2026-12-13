@@ -345,16 +345,17 @@ float CalcCSMShadowForCascade(int cascadeIdx, vec3 fragPos, vec3 normal, vec3 li
     projCoords = projCoords * 0.5 + 0.5;
 #endif
 
-    if (projCoords.z > 1.0) return 0.0;
+    if (any(lessThan(projCoords, vec3(0.0))) || any(greaterThan(projCoords, vec3(1.0)))) return 0.0;
 
-    float slopeFactor = 1.0 - dot(normal, lightDir);
-    float bias = u_ShadowBias + u_ShadowBias * 10.0 * slopeFactor;
-    // 远级联使用更大的 bias —— 按 texel 世界尺寸比例缩放
-    float texelScale = (u_CascadeTexelWorldSize[0] > 0.0)
-        ? u_CascadeTexelWorldSize[cascadeIdx] / u_CascadeTexelWorldSize[0]
-        : float(cascadeIdx + 1);
-    bias *= max(texelScale, 1.0);
-
+    // 世界空间偏移经正交投影转换到深度纹理单位，避免级联跨度放大接触间隙。
+    float cosine = clamp(dot(normal, lightDir), 0.1, 1.0);
+    float slopeFactor = 2.2 * sqrt(1.0 - cosine * cosine) / cosine;
+    float worldBias = u_ShadowBias + u_CascadeTexelWorldSize[cascadeIdx] * slopeFactor;
+    float depthScale = length(transpose(u_CascadeLightSpaceMatrices[cascadeIdx])[2].xyz);
+#ifndef VULKAN
+    depthScale *= 0.5;
+#endif
+    float bias = worldBias * depthScale;
     // 3x3 PCF
     float shadow = 0.0;
     vec2 texelSize = 1.0 / textureSize(u_CascadeShadowMaps[cascadeIdx], 0);
