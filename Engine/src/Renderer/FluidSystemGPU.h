@@ -76,6 +76,7 @@ namespace Engine
         void SetBenchmarkTimingReadback(bool blocking);
 
         uint32_t                             GetParticleCount() const { return m_ParticleCount; }
+        uint32_t                             GetActiveCount() const { return m_Emission.ActiveCount; }
         Ref<ShaderStorageBuffer>             GetParticleBuffer() const { return m_ParticleBuffer; }
         Ref<VertexArray>                     GetEmptyVAO() const { return m_EmptyVAO; }
         const std::vector<MeshSDFDebugBody>& GetMeshSDFDebugBodies() const { return m_MeshSDFDebugBodies; }
@@ -96,6 +97,8 @@ namespace Engine
                           const SPHKernelParams&       kp);
 
         uint32_t                 m_ParticleCount;
+        FluidEmissionRing        m_Emission{m_ParticleCount};
+        void                     DispatchEmission(const glm::vec3& emitterPos, const FluidEmitterComponent& emitter);
         FluidComputeBackend      m_RequestedBackend = FluidComputeBackend::Automatic;
         FluidComputeBackend      m_ActiveBackend    = FluidComputeBackend::Automatic;
         bool                     m_BackendReady     = false;

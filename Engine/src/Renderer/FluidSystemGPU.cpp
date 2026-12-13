@@ -490,6 +490,12 @@ namespace Engine
 
     void FluidSystemGPU::Emit(const glm::vec3& emitterPos, const FluidEmitterComponent& emitter)
     {
+        m_Emission = FluidEmissionRing{m_ParticleCount};
+        DispatchEmission(emitterPos, emitter);
+    }
+
+    void FluidSystemGPU::DispatchEmission(const glm::vec3& emitterPos, const FluidEmitterComponent& emitter)
+    {
         if (!m_Initialized || !m_BackendReady)
             return;
 
@@ -511,8 +517,11 @@ namespace Engine
         m_EmitShader->SetFloat3("u_InitialVelocity", emitter.InitialVelocity);
         m_EmitShader->SetInt("u_ParticleCount", static_cast<int>(m_ParticleCount));
         m_EmitShader->SetFloat("u_Time", m_TotalTime);
+        m_EmitShader->SetInt("u_Start", static_cast<int>(m_Emission.Start));
+        m_EmitShader->SetInt("u_Count", static_cast<int>(m_Emission.Count));
+        m_EmitShader->SetInt("u_RingSize", static_cast<int>(m_Emission.RingSize));
 
-        uint32_t groups = (m_ParticleCount + 63) / 64;
+        uint32_t groups = (m_Emission.Count + 63) / 64;
         RenderCommand::DispatchCompute(groups);
         RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
     }
@@ -572,6 +581,16 @@ namespace Engine
     {
         if (!m_Initialized)
             return;
+
+        // 固定速率下，循环覆盖最早的一批即按寿命回收。预热时只模拟已写入的连续前缀。
+        if (emitter.EmitRate > 0 && emitter.ParticleLifetime > 0 && m_ParticleCount)
+        {
+            m_Emission.Advance(m_ParticleCount, emitter.EmitRate, emitter.ParticleLifetime, dt);
+            if (m_Emission.Count)
+                DispatchEmission(emitterPos, emitter);
+            if (!m_Emission.ActiveCount)
+                return;
+        }
 
 #ifdef ENGINE_ENABLE_VULKAN
         // Vulkan 路径分派 — emit + SPH（density → PCISPH 迭代/WCSPH force）+ simulate 全流程
@@ -637,12 +656,12 @@ namespace Engine
         int   gridSize = static_cast<int>(m_Grid.GetGridSize());
 
         // Build spatial hash grid
-        m_Grid.Build(m_ParticleCount);
+        m_Grid.Build(m_Emission.ActiveCount);
 
         // SPH Density
         m_SurfaceNormalBuffer->Bind(8);
         m_SPHShaders.DensityShader->Bind();
-        m_SPHShaders.DensityShader->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
+        m_SPHShaders.DensityShader->SetInt("u_AliveCount", static_cast<int>(m_Emission.ActiveCount));
         m_SPHShaders.DensityShader->SetFloat("u_SmoothingRadius", kp.h);
         m_SPHShaders.DensityShader->SetFloat("u_ParticleMass", emitter.ParticleMass);
         m_SPHShaders.DensityShader->SetFloat("u_RestDensity", emitter.RestDensity);
@@ -652,7 +671,7 @@ namespace Engine
         m_SPHShaders.DensityShader->SetFloat("u_Poly6Coeff", kp.poly6Coeff);
         m_SPHShaders.DensityShader->SetFloat("u_SpikyCoeff", kp.spikyCoeff);
 
-        uint32_t sphGroups = (m_ParticleCount + 255) / 256;
+        uint32_t sphGroups = (m_Emission.ActiveCount + 255) / 256;
         m_SPHShaders.DensityShader->SetInt("u_ComputeNormals", 0);
         RenderCommand::DispatchCompute(sphGroups);
         RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
@@ -728,7 +747,7 @@ namespace Engine
             m_MeshSDFDebugStats.Enabled          = emitter.MeshSDFCoupling;
             m_MeshSDFDebugStats.BodyCount        = meshSDFCount;
             m_MeshSDFDebugStats.VoxelCount       = meshSDFVoxels;
-            m_MeshSDFDebugStats.EstimatedSamples = meshSDFCount * m_ParticleCount;
+            m_MeshSDFDebugStats.EstimatedSamples = meshSDFCount * m_Emission.ActiveCount;
             m_MeshSDFDebugStats.Resolution       = static_cast<uint32_t>(std::max(emitter.MeshSDFResolution, 0));
             m_MeshSDFDebugStats.Band             = emitter.MeshSDFBand;
             m_MeshSDFDebugStats.LastBuildCpuMs   = meshSDFBuildMs;
@@ -744,7 +763,7 @@ namespace Engine
 
             // PCISPH Init
             m_SPHShaders.PCISPHInit->Bind();
-            m_SPHShaders.PCISPHInit->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
+            m_SPHShaders.PCISPHInit->SetInt("u_AliveCount", static_cast<int>(m_Emission.ActiveCount));
             m_SPHShaders.PCISPHInit->SetFloat("u_SmoothingRadius", kp.h);
             m_SPHShaders.PCISPHInit->SetFloat("u_ParticleMass", emitter.ParticleMass);
             m_SPHShaders.PCISPHInit->SetFloat("u_Viscosity", emitter.Viscosity);
@@ -764,14 +783,14 @@ namespace Engine
             {
                 // Predict: x* = pos + dt * v*
                 m_SPHShaders.PCISPHPredict->Bind();
-                m_SPHShaders.PCISPHPredict->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
+                m_SPHShaders.PCISPHPredict->SetInt("u_AliveCount", static_cast<int>(m_Emission.ActiveCount));
                 m_SPHShaders.PCISPHPredict->SetFloat("u_DeltaTime", clampedDt);
                 RenderCommand::DispatchCompute(sphGroups);
                 RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
 
                 // Density: 在预测位置上计算密度和压力
                 m_SPHShaders.PCISPHDensity->Bind();
-                m_SPHShaders.PCISPHDensity->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
+                m_SPHShaders.PCISPHDensity->SetInt("u_AliveCount", static_cast<int>(m_Emission.ActiveCount));
                 m_SPHShaders.PCISPHDensity->SetFloat("u_SmoothingRadius", kp.h);
                 m_SPHShaders.PCISPHDensity->SetFloat("u_ParticleMass", emitter.ParticleMass);
                 m_SPHShaders.PCISPHDensity->SetFloat("u_RestDensity", emitter.RestDensity);
@@ -787,7 +806,7 @@ namespace Engine
 
                 // Force: 压力梯度力 + 刚体边界力 → v* += a_pressure * dt
                 m_SPHShaders.PCISPHForce->Bind();
-                m_SPHShaders.PCISPHForce->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
+                m_SPHShaders.PCISPHForce->SetInt("u_AliveCount", static_cast<int>(m_Emission.ActiveCount));
                 m_SPHShaders.PCISPHForce->SetFloat("u_SmoothingRadius", kp.h);
                 m_SPHShaders.PCISPHForce->SetFloat("u_ParticleMass", emitter.ParticleMass);
                 m_SPHShaders.PCISPHForce->SetFloat("u_DeltaTime", clampedDt);
@@ -806,7 +825,7 @@ namespace Engine
 
             // Apply: 将最终预测速度写回粒子（每帧都执行）
             m_SPHShaders.PCISPHApply->Bind();
-            m_SPHShaders.PCISPHApply->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
+            m_SPHShaders.PCISPHApply->SetInt("u_AliveCount", static_cast<int>(m_Emission.ActiveCount));
             m_SPHShaders.PCISPHApply->SetInt("u_WritePredictedPosition", 1);
             RenderCommand::DispatchCompute(sphGroups);
             RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
@@ -818,7 +837,7 @@ namespace Engine
             m_WCSPHResultBuffer->Bind(9);
             m_SPHShaders.ForceShader->Bind();
             m_SPHShaders.ForceShader->SetInt("u_ApplyForceResult", 0);
-            m_SPHShaders.ForceShader->SetInt("u_AliveCount", static_cast<int>(m_ParticleCount));
+            m_SPHShaders.ForceShader->SetInt("u_AliveCount", static_cast<int>(m_Emission.ActiveCount));
             m_SPHShaders.ForceShader->SetFloat("u_SmoothingRadius", kp.h);
             m_SPHShaders.ForceShader->SetFloat("u_ParticleMass", emitter.ParticleMass);
             m_SPHShaders.ForceShader->SetFloat("u_Viscosity", emitter.Viscosity);
@@ -891,7 +910,7 @@ namespace Engine
             m_MeshSDFDebugStats.Enabled          = emitter.MeshSDFCoupling;
             m_MeshSDFDebugStats.BodyCount        = meshSDFCount;
             m_MeshSDFDebugStats.VoxelCount       = meshSDFVoxels;
-            m_MeshSDFDebugStats.EstimatedSamples = meshSDFCount * m_ParticleCount;
+            m_MeshSDFDebugStats.EstimatedSamples = meshSDFCount * m_Emission.ActiveCount;
             m_MeshSDFDebugStats.Resolution       = static_cast<uint32_t>(std::max(emitter.MeshSDFResolution, 0));
             m_MeshSDFDebugStats.Band             = emitter.MeshSDFBand;
             m_MeshSDFDebugStats.LastBuildCpuMs   = meshSDFBuildMs;
@@ -919,13 +938,13 @@ namespace Engine
         m_SimulateShader->SetFloat("u_DeltaTime", clampedDt);
         m_SimulateShader->SetFloat3("u_Gravity", simGravity);
         m_SimulateShader->SetFloat("u_Damping", emitter.Damping);
-        m_SimulateShader->SetInt("u_ParticleCount", static_cast<int>(m_ParticleCount));
+        m_SimulateShader->SetInt("u_ParticleCount", static_cast<int>(m_Emission.ActiveCount));
         m_SimulateShader->SetFloat3("u_BoundaryMin", emitterPos + emitter.BoundaryMin);
         m_SimulateShader->SetFloat3("u_BoundaryMax", emitterPos + emitter.BoundaryMax);
         m_SimulateShader->SetInt("u_UseBoundary", emitter.UseBoundary ? 1 : 0);
         m_SimulateShader->SetInt("u_PCISPHMode", emitter.PCISPHEnabled ? 1 : 0);
 
-        uint32_t simGroups = (m_ParticleCount + 255) / 256;
+        uint32_t simGroups = (m_Emission.ActiveCount + 255) / 256;
         RenderCommand::DispatchCompute(simGroups);
         RenderCommand::MemoryBarrier(BarrierBit::ShaderStorage);
 
@@ -942,8 +961,8 @@ namespace Engine
     // CUDA 路径实现 —— SPH (Grid Build / Density / Force 或 PCISPH 全套) +
     // FluidSimulate（积分 + 边界）。Emit 走 GL，Update 走 CUDA。失败时 fallback 到 GL。
     //
-    // fluid 没有 Particle 的 dead list / counter buffer——所有 m_ParticleCount 个粒子
-    // 都是 alive 的，SPH 内核以 aliveCount=m_ParticleCount 直接 iterate particles[0..N-1]，
+    // fluid 没有 Particle 的 dead list / counter buffer——所有 m_Emission.ActiveCount 个粒子
+    // 都是 alive 的，SPH 内核以 aliveCount=m_Emission.ActiveCount 直接 iterate particles[0..N-1]，
     // 而 SPHCtx 内部维护 sortedIndices（CUB prefix sum 后的紧凑顺序）。
     //
     // 支持范围：BoxCollider / SphereCollider 刚体耦合。Mesh SDF 体素耦合未实现——
@@ -1012,7 +1031,7 @@ namespace Engine
         sphP.deltaTime       = clampedDt;
         sphP.gridSize        = gridSize;
         sphP.cellSize        = cellSize;
-        sphP.aliveCount      = static_cast<int>(m_ParticleCount);
+        sphP.aliveCount      = static_cast<int>(m_Emission.ActiveCount);
         sphP.gravity[0]      = emitter.Gravity.x;
         sphP.gravity[1]      = emitter.Gravity.y;
         sphP.gravity[2]      = emitter.Gravity.z;
@@ -1034,7 +1053,8 @@ namespace Engine
         // 由 UpdateCuda 入口的能力检查显式拦截，不再静默失效；此处保留内核限制说明。
 
         // Pass a: Grid Build
-        CudaInterop::LaunchSPHGridBuild(m_CudaImpl->SPHCtx, devParticles, m_ParticleCount, gridSize, cellSize, strm);
+        CudaInterop::LaunchSPHGridBuild(m_CudaImpl->SPHCtx, devParticles, m_Emission.ActiveCount, gridSize, cellSize,
+                                        strm);
 
         // 与 OpenGL/Vulkan 保持相同顺序：PCISPH Init 也依赖当前粒子密度，
         // 因此基础 density pass 不能只在 WCSPH 分支执行。
@@ -1059,13 +1079,13 @@ namespace Engine
                 // 与 OpenGL 基准路径一致：所有迭代复用原始位置构建的网格。
                 ip.usePredictedPos = 0;
                 CudaInterop::LaunchPCISPHPredict(m_CudaImpl->SPHCtx, devParticles, clampedDt,
-                                                 static_cast<int>(m_ParticleCount), strm);
+                                                 static_cast<int>(m_Emission.ActiveCount), strm);
                 CudaInterop::LaunchPCISPHDensity(m_CudaImpl->SPHCtx, devParticles, sphP, ip, strm);
                 CudaInterop::LaunchPCISPHForce(m_CudaImpl->SPHCtx, devParticles, sphP, ip, strm);
             }
 
-            CudaInterop::LaunchPCISPHApply(m_CudaImpl->SPHCtx, devParticles, static_cast<int>(m_ParticleCount), true,
-                                           strm);
+            CudaInterop::LaunchPCISPHApply(m_CudaImpl->SPHCtx, devParticles, static_cast<int>(m_Emission.ActiveCount),
+                                           true, strm);
         }
         else
         {
@@ -1093,7 +1113,7 @@ namespace Engine
         sp.boundaryMax[1] = emitterPos.y + emitter.BoundaryMax.y;
         sp.boundaryMax[2] = emitterPos.z + emitter.BoundaryMax.z;
         sp.useBoundary    = emitter.UseBoundary ? 1 : 0;
-        sp.particleCount  = static_cast<int>(m_ParticleCount);
+        sp.particleCount  = static_cast<int>(m_Emission.ActiveCount);
         sp.pcisphMode     = emitter.PCISPHEnabled ? 1 : 0;
         CudaInterop::LaunchSPHSimulate(devParticles, sp, strm);
 
@@ -1379,9 +1399,9 @@ namespace Engine
         }
 
         FluidEmitParamsUBO ubo{};
-        ubo.EmitterPosV      = glm::vec4(box.Center, 0.0f);
-        ubo.EmitExtentsV     = glm::vec4(box.HalfExtents, 0.0f);
-        ubo.InitialVelocityV = glm::vec4(initialVelocity, 0.0f);
+        ubo.EmitterPosV      = glm::vec4(box.Center, float(m_Emission.Start));
+        ubo.EmitExtentsV     = glm::vec4(box.HalfExtents, float(m_Emission.Count));
+        ubo.InitialVelocityV = glm::vec4(initialVelocity, float(m_Emission.RingSize));
         m_EmitParamsUBO->SetData(&ubo, sizeof(ubo));
 
         auto vkEmitUBO = std::dynamic_pointer_cast<VulkanUniformBuffer>(m_EmitParamsUBO);
@@ -1407,7 +1427,7 @@ namespace Engine
         pc.Time          = m_TotalTime;
         cmdBuf.PushConstants(m_VulkanResources->EmitPipeline.Layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
 
-        const uint32_t groups = (m_ParticleCount + 63) / 64;
+        const uint32_t groups = (m_Emission.Count + 63) / 64;
         if (groups > 0)
             cmdBuf.Dispatch(groups, 1, 1);
 
@@ -1574,7 +1594,7 @@ namespace Engine
             m_MeshSDFDebugStats.Enabled          = emitter.MeshSDFCoupling;
             m_MeshSDFDebugStats.BodyCount        = meshSDFCount;
             m_MeshSDFDebugStats.VoxelCount       = meshSDFVoxels;
-            m_MeshSDFDebugStats.EstimatedSamples = meshSDFCount * m_ParticleCount;
+            m_MeshSDFDebugStats.EstimatedSamples = meshSDFCount * m_Emission.ActiveCount;
             m_MeshSDFDebugStats.Resolution       = static_cast<uint32_t>(std::max(emitter.MeshSDFResolution, 0));
             m_MeshSDFDebugStats.Band             = emitter.MeshSDFBand;
             m_MeshSDFDebugStats.LastBuildCpuMs   = meshSDFBuildMs;
@@ -1598,7 +1618,7 @@ namespace Engine
 
             m_Grid.SetExternalBuffers(m_ParticleBuffer, m_AliveList, emitter.PCISPHEnabled ? m_PCISPHBuffer : nullptr);
             m_Grid.ResetFrameResources();
-            m_Grid.BuildVulkan(cmd, m_ParticleCount, /*predicted=*/false);
+            m_Grid.BuildVulkan(cmd, m_Emission.ActiveCount, /*predicted=*/false);
             ssboBarrierFn();
 
             // 各 SPH dispatch 共用（D-24）：set 按帧槽缓存——首帧写、后续只 bind → PC → dispatch → barrier
@@ -1659,12 +1679,12 @@ namespace Engine
                 cmdBuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipe.Layout, 0, {set});
 
                 SPHPushConstants pcVal{};
-                pcVal.AliveCount      = m_ParticleCount;
+                pcVal.AliveCount      = m_Emission.ActiveCount;
                 pcVal.DeltaTime       = clampedDt;
                 pcVal.UsePredictedPos = usePredictedPos;
                 cmdBuf.PushConstants(pipe.Layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcVal), &pcVal);
 
-                uint32_t groups = (m_ParticleCount + 255) / 256;
+                uint32_t groups = (m_Emission.ActiveCount + 255) / 256;
                 if (groups > 0)
                     cmdBuf.Dispatch(groups, 1, 1);
                 ssboComputeFn();
@@ -1765,11 +1785,11 @@ namespace Engine
 
             FluidSimulatePC simPC{};
             simPC.DeltaTime     = clampedDt;
-            simPC.ParticleCount = m_ParticleCount;
+            simPC.ParticleCount = m_Emission.ActiveCount;
             cmdBuf.PushConstants(m_VulkanResources->SimulatePipeline.Layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                  sizeof(FluidSimulatePC), &simPC);
 
-            const uint32_t simGroups = (m_ParticleCount + 255) / 256;
+            const uint32_t simGroups = (m_Emission.ActiveCount + 255) / 256;
             if (simGroups > 0)
                 cmdBuf.Dispatch(simGroups, 1, 1);
 

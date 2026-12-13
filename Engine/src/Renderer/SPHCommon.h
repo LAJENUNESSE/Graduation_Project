@@ -6,10 +6,47 @@
 
 #include <entt/entt.hpp>
 #include <glm/glm.hpp>
+#include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace Engine
 {
+    // 固定速率下按寿命确定环形窗口大小，未填满时有效粒子连续存放在缓冲区前部。
+    struct FluidEmissionRing
+    {
+        uint32_t ActiveCount;
+        uint32_t Count    = ActiveCount;
+        uint32_t Start    = 0;
+        uint32_t RingSize = 0;
+        double   Fraction = 0;
+
+        void Advance(uint32_t capacity, float rate, float lifetime, float dt)
+        {
+            if (!capacity || !(rate > 0 && lifetime > 0))
+            {
+                *this = FluidEmissionRing{capacity};
+                return;
+            }
+            const auto size =
+                static_cast<uint32_t>(std::clamp(std::round(double(rate) * lifetime), 1.0, double(capacity)));
+            if (size != RingSize)
+            {
+                RingSize    = size;
+                ActiveCount = Start = Count = 0;
+                Fraction                    = 0;
+            }
+            Start = (Start + Count) % size;
+            Fraction += double(rate) * std::clamp(dt, 0.0f, 0.05f);
+            Count = static_cast<uint32_t>(std::min(std::floor(Fraction), double(size)));
+            Fraction -= std::floor(Fraction);
+            ActiveCount = std::min(size, ActiveCount + Count);
+
+            if (double(rate) * lifetime < Fraction)
+                ActiveCount = Count = 0;
+        }
+    };
+
     struct FluidEmissionBox
     {
         glm::vec3 Center;

@@ -301,3 +301,29 @@ TEST(CollectRigidBodies, EntityWithBothBoxAndSphere)
     EXPECT_FLOAT_EQ(bodies[0].posAndType.w, 0.0f); // box
     EXPECT_FLOAT_EQ(bodies[1].posAndType.w, 1.0f); // sphere
 }
+
+TEST(FluidEmissionRing, WaterfallWarmsUpAndRecycles)
+{
+    FluidEmissionRing ring{20000};
+    for (int i = 0; i < 36; ++i)
+        ring.Advance(20000, 10500, 1.8f, 0.05f);
+    EXPECT_EQ(ring.ActiveCount, 18900u);
+    ring.Advance(20000, 10500, 1.8f, 0.05f);
+    EXPECT_EQ(ring.Start, 0u);
+    EXPECT_EQ(ring.Count, 525u);
+    EXPECT_EQ(ring.ActiveCount, 18900u);
+}
+
+TEST(FluidEmissionRing, FractionalRateCapacityAndReset)
+{
+    FluidEmissionRing ring{3};
+    ring.Advance(3, 10, 1, 0.05f);
+    EXPECT_EQ(ring.ActiveCount, 0u);
+    ring.Advance(3, 10, 1, 0.05f);
+    EXPECT_EQ(ring.ActiveCount, 1u);
+    ring.Advance(3, 1000, 1, 0.05f);
+    EXPECT_EQ(ring.Count, 3u);
+    ring.Advance(3, 0, 0, 0.05f);
+    EXPECT_EQ(ring.RingSize, 0u);
+    EXPECT_EQ(ring.ActiveCount, 3u);
+}

@@ -1,7 +1,7 @@
 #type compute
 #version 430 core
 
-// 流体粒子一次性发射 — 在 EmitExtents 区域内随机分布
+// 一次性发射或按寿命循环覆盖指定区间
 // 粒子使用与 ParticleSystemGPU 相同的 80 bytes 结构（兼容现有 SPH 着色器）
 
 layout(local_size_x = 64) in;
@@ -38,6 +38,9 @@ layout(push_constant) uniform PushConstants
 #define EVEL         u_InitialVelocityV.xyz
 #define PCOUNT       pc.u_ParticleCountPC
 #define TIME_VAL     pc.u_TimePC
+#define START_IDX uint(u_EmitterPosV.w)
+#define EMIT_COUNT uint(u_EmitExtentsV.w)
+#define RING_SIZE uint(u_InitialVelocityV.w)
 #else
 layout(std430, binding = 0) buffer ParticlePool { GPUParticle particles[]; };
 
@@ -46,6 +49,10 @@ uniform vec3  u_EmitExtents;      // 发射区域半尺寸
 uniform vec3  u_InitialVelocity;
 uniform int   u_ParticleCount;
 uniform float u_Time;
+uniform int u_Start, u_Count, u_RingSize;
+#define START_IDX uint(u_Start)
+#define EMIT_COUNT uint(u_Count)
+#define RING_SIZE uint(u_RingSize)
 
 #define EPOS         u_EmitterPos
 #define EEXT         u_EmitExtents
@@ -70,7 +77,8 @@ float rand01(inout uint seed)
 void main()
 {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= PCOUNT) return;
+    if (idx >= PCOUNT || idx >= EMIT_COUNT) return;
+    if (RING_SIZE > 0u) idx = (START_IDX + idx) % RING_SIZE;
 
     uint seed = pcg_hash(idx + uint(TIME_VAL * 1000.0) * 1099u);
 

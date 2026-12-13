@@ -434,12 +434,12 @@ namespace Engine
                                    {
                                        auto& emitter = fluidView.get<FluidEmitterComponent>(entity);
                                        auto& system  = m_FluidSystems[static_cast<uint32_t>(entity)];
-                                       if (!system)
+                                       if (!system || !system->GetActiveCount())
                                            continue;
 
                                        // Screen-Space Fluid 渲染
                                        m_FluidRenderer.Render(system->GetParticleBuffer(), system->GetEmptyVAO(),
-                                                              emitter.ParticleCount, emitter.ParticleRadius,
+                                                              system->GetActiveCount(), emitter.ParticleRadius,
                                                               ctx.Camera->GetViewMatrix(), ctx.Camera->GetProjection(),
                                                               ctx.SceneColorTexID, ctx.SceneDepthTexID, emitter,
                                                               m_HDRFramebuffer);
@@ -588,7 +588,9 @@ namespace Engine
             // 发射策略：lifetime 模式下 EmitRate/ParticleLifetime 仅在 Update 内部消费；
             // 否则保持一次性/FaucetWater 持续发射逻辑
             const bool lifetimeMode = (emitter.EmitRate > 0.0f && emitter.ParticleLifetime > 0.0f);
-            if (!lifetimeMode)
+            if (lifetimeMode)
+                m_FluidEmitted.erase(eid);
+            else
             {
                 const bool continuousEmit = (emitter.CurrentPreset == FluidEmitterComponent::Preset::FaucetWater);
                 if (continuousEmit)
