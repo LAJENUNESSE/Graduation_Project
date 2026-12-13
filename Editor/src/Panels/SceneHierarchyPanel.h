@@ -17,7 +17,7 @@ namespace Engine
         SceneHierarchyPanel() = default;
         SceneHierarchyPanel(const Ref<Scene>& scene);
 
-        void SetContext(const Ref<Scene>& scene);
+        void SetContext(const Ref<Scene>& scene, bool preserveSelection = false);
         void SetCommandHistory(CommandHistory* history) { m_CommandHistory = history; }
         void SetReadOnly(bool readOnly) { m_ReadOnly = readOnly; }
 

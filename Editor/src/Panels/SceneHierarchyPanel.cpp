@@ -17,10 +17,22 @@ namespace Engine
         SetContext(scene);
     }
 
-    void SceneHierarchyPanel::SetContext(const Ref<Scene>& scene)
+    void SceneHierarchyPanel::SetContext(const Ref<Scene>& scene, bool preserveSelection)
     {
-        m_Context = scene;
-        m_SelectedEntities.clear();
+        // 播放副本保留 UUID，但实体句柄和所属注册表都可能变化。
+        std::vector<Entity> selection;
+        if (preserveSelection && scene)
+        {
+            for (Entity selected : m_SelectedEntities)
+            {
+                if (!IsEntityValid(selected))
+                    continue;
+                if (Entity mapped = scene->FindEntityByUUID(selected.GetUUID()))
+                    selection.push_back(mapped);
+            }
+        }
+        m_Context          = scene;
+        m_SelectedEntities = std::move(selection);
     }
 
     Entity SceneHierarchyPanel::GetSelectedEntity() const
@@ -330,7 +342,8 @@ namespace Engine
 
     bool SceneHierarchyPanel::IsEntityValid(Entity entity) const
     {
-        return m_Context && entity && m_Context->GetRegistry().valid(static_cast<entt::entity>(entity));
+        return m_Context && entity && entity.GetScene() == m_Context.get() &&
+               m_Context->GetRegistry().valid(static_cast<entt::entity>(entity));
     }
     bool SceneHierarchyPanel::EntityMatchesFilter(Entity entity) const
     {
