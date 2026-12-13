@@ -680,39 +680,35 @@ namespace Engine
         UpdateParticleSystems();
         UpdateFluidSystems();
 
-        // 主场景渲染到 HDR FBO
-        m_HDRFramebuffer->Bind();
-        RenderCommand::SetClearColor({0.1f, 0.1f, 0.1f, 1.0f});
-        RenderCommand::Clear();
-        m_HDRFramebuffer->ClearAttachment(1, -1);
-
         const bool msaaEnabled = m_HDRFramebuffer->IsMSAAEnabled();
 
-        // 先写入当前帧几何深度，供后续 SSAO 采样
-        for (auto& pass : m_PassQueue)
+        const bool needsSSAO = m_SSAOEnabled && RendererAPI::GetAPI() == RendererAPI::API::OpenGL;
+        // MSAA 只解析颜色，粒子、流体和调试绘制仍需单采样深度。
+        if (needsSSAO || msaaEnabled)
         {
-            bool runPass = pass.Enabled && (pass.Name == "GeometryPass" || pass.Name == "SkyboxPass" ||
-                                            pass.Name == "TerrainPass" || pass.Name == "GrassPass");
-
-            if (runPass)
-                pass.ExecuteFn(m_Context);
+            m_HDRFramebuffer->Bind();
+            RenderCommand::SetClearColor({0.1f, 0.1f, 0.1f, 1.0f});
+            RenderCommand::Clear();
+            m_HDRFramebuffer->ClearAttachment(1, -1);
+            RenderGeometryAndSkybox();
+            m_HDRFramebuffer->Unbind();
+        }
+        if (needsSSAO)
+        {
+            m_Context.SSAODepthTexID = m_HDRFramebuffer->GetDepthAttachmentRendererID();
+            for (auto& pass : m_PassQueue)
+            {
+                if (pass.Enabled && pass.Name == "SSAOPass")
+                    pass.ExecuteFn(m_Context);
+            }
+        }
+        else
+        {
+            m_Context.SSAODepthTexID = 0;
+            m_SSAOBlurredTexID       = 0;
         }
 
-        m_HDRFramebuffer->Unbind();
-
-        // SSAO：在几何渲染完成后执行，使用当前帧的深度
-        // GeometryPass 消费上一帧的 m_SSAOBlurredTexID（首帧为 0，自动跳过）
-        m_Context.SSAODepthTexID = m_HDRFramebuffer->GetDepthAttachmentRendererID();
-        for (auto& pass : m_PassQueue)
-        {
-            // Phase 8.2：SSAO 链路的深度回读/噪声纹理在 Vulkan path 未接通，跳过
-            if (RendererAPI::GetAPI() == RendererAPI::API::Vulkan && pass.Name == "SSAOPass")
-                continue;
-            if (pass.Enabled && pass.Name == "SSAOPass")
-                pass.ExecuteFn(m_Context);
-        }
-
-        // MSAA: re-render geometry+skybox to MSAA FBO, then blit
+        // 主场景渲染到 HDR FBO
         if (msaaEnabled)
         {
             m_HDRFramebuffer->BindMSAA();
