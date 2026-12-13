@@ -54,7 +54,10 @@ namespace Engine
                 auto&       mat     = cachedMats[i];
                 const auto& subMesh = subMeshes[i];
 
-                mat->Set("u_Color", meshRenderer.Color);
+                // 视频替换原材质，普通模型保留组件的整体调色和透明度。
+                const auto tint =
+                    videoTex ? meshRenderer.Color : meshRenderer.Color * glm::vec4(subMesh.BaseColor, 1.0f);
+                mat->Set("u_Color", tint);
                 mat->Set("u_EntityID", static_cast<int>(entity));
                 mat->Set("u_Tiling", meshRenderer.Tiling);
                 mat->Set("u_Metallic", meshRenderer.Metallic);

@@ -369,7 +369,17 @@ namespace Engine
                 continue;
 
             SubMesh sub;
-            sub.IndexCount = static_cast<uint32_t>(indices.size());
+            sub.IndexCount        = static_cast<uint32_t>(indices.size());
+            const aiMaterial* mat = materialIndex < scene->mNumMaterials ? scene->mMaterials[materialIndex] : nullptr;
+            if (mat)
+            {
+                // PBR 基色优先，传统材质回退到漫反射色（OBJ 的 Kd）。
+                aiColor3D color;
+                if (mat->Get(AI_MATKEY_BASE_COLOR, color) == AI_SUCCESS ||
+                    (mat->GetName() != aiString(AI_DEFAULT_MATERIAL_NAME) &&
+                     mat->Get(AI_MATKEY_COLOR_DIFFUSE, color) == AI_SUCCESS))
+                    sub.BaseColor = {color.r, color.g, color.b};
+            }
 
             // 无头模式：跳过 GPU 缓冲与纹理上传，保留路径信息（物理侧 LoadMeshData 走 assimp 独立重读）
             if (!Headless::Enabled())
@@ -387,9 +397,8 @@ namespace Engine
                 sub.VAO = vertexArray;
 
                 // Extract diffuse texture from material
-                if (materialIndex < scene->mNumMaterials)
+                if (mat)
                 {
-                    aiMaterial* mat = scene->mMaterials[materialIndex];
                     if (mat->GetTextureCount(aiTextureType_DIFFUSE) > 0)
                     {
                         aiString texPath;

@@ -5,6 +5,7 @@
 #include "Renderer/VertexArray.h"
 
 #include <cstdint>
+#include <glm/vec3.hpp>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@ namespace Engine
         AssetHandle      DiffuseTextureAsset; // loaded texture handle
         std::string      NormalTexturePath;   // relative path (extracted from model)
         AssetHandle      NormalTextureAsset;  // loaded normal map handle
+        glm::vec3        BaseColor{1.0f};     // 未提供材质颜色时保留组件原色
     };
 
     class Mesh
