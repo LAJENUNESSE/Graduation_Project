@@ -9,6 +9,14 @@
 #include "Core/EntryPoint.h"
 #undef ENGINE_VALIDATE_STARTUP_ARGUMENTS
 
+#if defined(_WIN32) && defined(ENGINE_ENABLE_CUDA)
+// 在混合显卡笔记本上请求由 NVIDIA 独显创建 GL 上下文，系统显卡偏好仍由用户控制。
+extern "C"
+{
+    __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+}
+#endif
+
 namespace Engine
 {
 

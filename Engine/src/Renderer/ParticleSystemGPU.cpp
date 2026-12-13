@@ -725,9 +725,11 @@ namespace Engine
             m_CudaImpl->InitAttempted = true;
 
             if (m_CudaImpl->RequestedInteropBackend == InteropBackend::CudaGL &&
-                RendererAPI::GetAPI() == RendererAPI::API::OpenGL && !CudaInterop::IsCudaPoisoned())
+                RendererAPI::GetAPI() == RendererAPI::API::OpenGL)
+                m_CudaImpl->GLInterop = CudaGLInteropContext::TryCreate();
+
+            if (m_CudaImpl->GLInterop)
             {
-                m_CudaImpl->GLInterop = CreateScope<CudaGLInteropContext>();
                 m_CudaImpl->SlotParticle =
                     m_CudaImpl->GLInterop->RegisterBuffer(m_ParticleBuffer->GetRendererID(), "ParticleBuffer");
                 m_CudaImpl->SlotDeadList =

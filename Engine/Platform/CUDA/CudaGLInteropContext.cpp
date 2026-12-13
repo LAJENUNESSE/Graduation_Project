@@ -2,6 +2,7 @@
 #include "Platform/CUDA/CudaGLInteropContext.h"
 #include "Platform/CUDA/CudaErrorHandling.h"
 #include "Core/Log.h"
+#include "Renderer/RendererCapabilities.h"
 
 #ifdef _WIN32
 #include <windows.h> // WINGDIAPI / APIENTRY — required before <GL/gl.h>
@@ -46,54 +47,51 @@ namespace Engine
         };
 
         std::vector<Slot> slots;
-        cudaStream_t      stream   = nullptr;
-        int               deviceId = -1;
-        bool              mapped   = false;
+        cudaStream_t      stream             = nullptr;
+        bool              mapped             = false;
+        bool              registrationFailed = false;
     };
 
     // ------------------------------------------------------------------ 静态
 
-    bool CudaGLInteropContext::ProbeDeviceMatch()
+    Scope<CudaGLInteropContext> CudaGLInteropContext::TryCreate()
     {
         if (CudaInterop::IsCudaPoisoned())
-            return false;
+            return nullptr;
 
         unsigned int count  = 0;
         int          device = -1;
         cudaError_t  err    = cudaGLGetDevices(&count, &device, 1, cudaGLDeviceListAll);
         if (err != cudaSuccess || count == 0)
         {
-            ENGINE_CORE_WARN("[CUDA] ProbeDeviceMatch: count={0}, err={1}", count, cudaGetErrorString(err));
-            return false;
-        }
-        return true;
-    }
-
-    // ------------------------------------------------------------------ 构造/析构
-
-    CudaGLInteropContext::CudaGLInteropContext() : m_Impl(CreateScope<Impl>())
-    {
-        unsigned int count  = 0;
-        int          device = -1;
-        cudaError_t  err    = cudaGLGetDevices(&count, &device, 1, cudaGLDeviceListAll);
-        if (err != cudaSuccess || count == 0)
-        {
-            ENGINE_CORE_ERROR("[CUDA] No CUDA device matching GL context");
-            CudaInterop::PoisonCuda("No CUDA device matching GL context");
-            return;
+            // 混合显卡上 GL 可能由核显驱动。探测失败不代表已有 CUDA 上下文损坏。
+            if (err != cudaSuccess)
+                cudaGetLastError();
+            const auto& caps   = RendererCapabilities::Get();
+            static bool warned = false;
+            if (!warned)
+            {
+                ENGINE_CORE_WARN("[CUDA] 当前 OpenGL 设备不支持 CUDA 互操作，自动模式使用 GL Compute。"
+                                 "GL={} / {}，cudaGLGetDevices={}，设备数={}。双显卡请将编辑器设为高性能 NVIDIA GPU。",
+                                 caps.VendorString, caps.RendererString, cudaGetErrorString(err), count);
+                warned = true;
+            }
+            return nullptr;
         }
 
+        Scope<CudaGLInteropContext> context(new CudaGLInteropContext());
         if (!CUDA_CHECK(cudaSetDevice(device)))
-            return;
-        m_Impl->deviceId = device;
-
-        if (!CUDA_CHECK(cudaStreamCreate(&m_Impl->stream)))
-            return;
+            return nullptr;
+        if (!CUDA_CHECK(cudaStreamCreate(&context->m_Impl->stream)))
+            return nullptr;
 
         cudaDeviceProp prop{};
         cudaGetDeviceProperties(&prop, device);
         ENGINE_CORE_INFO("[CUDA] Device {0}: {1} (SM {2}.{3})", device, prop.name, prop.major, prop.minor);
+        return context;
     }
+
+    CudaGLInteropContext::CudaGLInteropContext() : m_Impl(CreateScope<Impl>()) {}
 
     CudaGLInteropContext::~CudaGLInteropContext()
     {
@@ -111,11 +109,16 @@ namespace Engine
 
     int CudaGLInteropContext::RegisterBuffer(uint32_t glBufferID, const char* debugName)
     {
+        if (m_Impl->registrationFailed || CudaInterop::IsCudaPoisoned())
+            return -1;
+
         cudaGraphicsResource_t resource = nullptr;
         cudaError_t            err = cudaGraphicsGLRegisterBuffer(&resource, glBufferID, cudaGraphicsRegisterFlagsNone);
 
         if (err != cudaSuccess)
         {
+            m_Impl->registrationFailed = true;
+            cudaGetLastError();
             ENGINE_CORE_ERROR("[CUDA] RegisterBuffer '{0}' (GL id={1}) failed: {2}", debugName, glBufferID,
                               CudaErrStr(err));
             return -1;

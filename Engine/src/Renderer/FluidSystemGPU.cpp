@@ -368,9 +368,11 @@ namespace Engine
                     forceGL = (env[0] == '1');
             }
 
-            if (!forceGL && CudaGLInteropContext::ProbeDeviceMatch())
+            if (!forceGL)
+                m_CudaImpl->GLInterop = CudaGLInteropContext::TryCreate();
+
+            if (m_CudaImpl->GLInterop)
             {
-                m_CudaImpl->GLInterop = CreateScope<CudaGLInteropContext>();
                 m_CudaImpl->SlotParticle =
                     m_CudaImpl->GLInterop->RegisterBuffer(m_ParticleBuffer->GetRendererID(), "FluidParticleBuffer");
 
@@ -403,7 +405,7 @@ namespace Engine
                     m_CudaImpl->GLInterop.reset();
                 }
             }
-            else if (!forceGL)
+            else if (!forceGL && !CudaInterop::IsCudaPoisoned())
             {
                 m_BackendFailureReason = "CUDA device does not match the active OpenGL device";
             }

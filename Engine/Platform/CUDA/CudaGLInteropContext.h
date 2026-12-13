@@ -17,11 +17,8 @@ namespace Engine
     class CudaGLInteropContext
     {
     public:
-        // 探测当前 GL 上下文的设备是否支持 CUDA 互操作。
-        // 在构建实例之前调用是安全的。
-        static bool ProbeDeviceMatch();
-
-        CudaGLInteropContext();
+        // 仅当当前 GL 设备匹配且流创建成功时返回可用实例。
+        static Scope<CudaGLInteropContext> TryCreate();
         ~CudaGLInteropContext();
 
         // 非可复制，非可移动（资源与设备/上下文相关）
@@ -56,6 +53,7 @@ namespace Engine
         int  GetSlotCount() const;
 
     private:
+        CudaGLInteropContext();
         struct Impl;
         Scope<Impl> m_Impl;
     };
