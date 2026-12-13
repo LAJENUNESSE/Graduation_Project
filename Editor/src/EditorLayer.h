@@ -62,9 +62,10 @@ namespace Engine
         Ref<Scene>                          m_ActiveScene;
         std::optional<EditorRenderSettings> m_PrePlayRenderSettings;
         NetworkSessionController            m_NetworkSession;
-        float                               m_AutosaveTimer  = 0.0f;
-        bool                                m_LayoutLocked   = false;
-        static constexpr float              AutosaveInterval = 300.0f; // 5 分钟
+        float                               m_AutosaveTimer          = 0.0f;
+        bool                                m_LayoutLocked           = false;
+        int                                 m_ViewportBenchmarkFrame = -1;
+        static constexpr float              AutosaveInterval         = 300.0f; // 5 分钟
     };
 
 } // namespace Engine

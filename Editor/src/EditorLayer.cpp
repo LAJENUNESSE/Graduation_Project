@@ -15,11 +15,14 @@
 #include "EditorViewportController.h"
 #include "Panels/RenderSettingsPanel.h"
 #include "Renderer/Mesh.h"
+#include "Renderer/RendererAPI.h"
 #include "Renderer/SceneRenderer.h"
 #include "Scene/Components.h"
 #include "UndoSystem.h"
 
 #include <filesystem>
+#include <glm/gtc/matrix_transform.hpp>
+#include <string_view>
 
 namespace Engine
 {
@@ -115,6 +118,20 @@ namespace Engine
         // 启动时检查崩溃恢复
         CheckAndPromptRestore();
         UpdateWindowTitle();
+        const char* benchmark = std::getenv("ENGINE_VIEWPORT_BENCHMARK");
+        if (benchmark && std::string_view(benchmark) == "campus")
+        {
+            if (RendererAPI::GetAPI() != RendererAPI::API::OpenGL ||
+                m_Boot->SceneSession().GetCurrentScenePath().empty() || m_Boot->SceneSession().IsDirty())
+            {
+                ENGINE_ERROR("校园基准需要 OpenGL 和通过 --scene 打开的已保存场景");
+                Application::Get().Close(2);
+                return;
+            }
+            m_ViewportBenchmarkFrame = 0;
+            Application::Get().GetWindow().SetVSync(false);
+            Application::Get().SetTargetFrameRate(144.0f);
+        }
     }
 
     void EditorLayer::OnDetach()
@@ -146,7 +163,31 @@ namespace Engine
             m_AutosaveTimer = 0.0f;
         }
 
-        m_Boot->ViewportController().OnUpdate(ts, *m_ActiveScene);
+        auto&      viewport     = m_Boot->ViewportController();
+        const bool benchmarking = m_ViewportBenchmarkFrame >= 0;
+        if (benchmarking)
+        {
+            // 先验证 144 FPS 限帧，再正反各跑一次，降低温度和运行顺序的影响。
+            using R                = EditorViewportController::Resolution;
+            constexpr R   order[]  = {R::HD, R::FullHD, R::QHD, R::UHD, R::UHD, R::QHD, R::FullHD, R::HD};
+            constexpr int capped   = 180;
+            constexpr int perStage = 120 + 600 + 8; // 预热、测量、等待整帧时间戳
+            const int     frame    = m_ViewportBenchmarkFrame++;
+            const int     stage    = frame < capped ? 0 : (frame - capped) / perStage;
+            Application::Get().SetFrameRateLimitEnabled(frame < capped);
+            viewport.SetResolution(order[stage]);
+            if (frame + 1 == capped + perStage * static_cast<int>(std::size(order)))
+            {
+                m_ViewportBenchmarkFrame = -1;
+                if (!m_Boot->SceneSession().IsDirty())
+                    Application::Get().Close();
+                else
+                    ENGINE_WARN("场景有未保存的改动，取消基准自动退出");
+            }
+        }
+        viewport.OnUpdate(ts, *m_ActiveScene);
+        if (benchmarking)
+            viewport.GetCamera().SetViewMatrix(glm::lookAt(glm::vec3(240, 240, 340), glm::vec3(0), glm::vec3(0, 1, 0)));
         AssetManager::Update(ts);
         m_NetworkSession.PollNetwork();
 
