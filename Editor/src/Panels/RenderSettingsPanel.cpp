@@ -1,4 +1,6 @@
 #include "RenderSettingsPanel.h"
+#include "EditorViewportController.h"
+#include "Renderer/RendererAPI.h"
 #include "Asset/PathUtils.h"
 #include "Core/Application.h"
 #include "Core/FileDialogs.h"
@@ -206,8 +208,29 @@ namespace Engine
         ImGui::Separator();
         ImGui::Text("帧率控制");
         {
-            auto& app   = Application::Get();
-            bool  vsync = app.GetWindow().IsVSync();
+            if (m_Viewport)
+            {
+                int         preset   = static_cast<int>(m_Viewport->GetResolution());
+                const char* labels[] = {"跟随视口", "1280 x 720", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
+                if (ImGui::Combo("渲染分辨率", &preset, labels, IM_ARRAYSIZE(labels)))
+                    m_Viewport->SetResolution(static_cast<EditorViewportController::Resolution>(preset));
+                const auto& spec = m_Viewport->GetHDRFramebuffer()->GetSpecification();
+                ImGui::Text("实际渲染 %u x %u", spec.Width, spec.Height);
+            }
+            auto& app = Application::Get();
+            // Vulkan 的呈现模式由交换链决定，现有 VSync 接口只能控制 OpenGL。
+            if (RendererAPI::GetAPI() == RendererAPI::API::OpenGL && ImGui::Checkbox("不限帧基准模式", &m_Uncapped))
+            {
+                if (m_Uncapped)
+                {
+                    m_PreviousVSync = app.GetWindow().IsVSync();
+                    m_PreviousLimit = app.IsFrameRateLimitEnabled();
+                }
+                app.GetWindow().SetVSync(!m_Uncapped && m_PreviousVSync);
+                app.SetFrameRateLimitEnabled(!m_Uncapped && m_PreviousLimit);
+            }
+            ImGui::BeginDisabled(m_Uncapped);
+            bool vsync = app.GetWindow().IsVSync();
             if (ImGui::Checkbox("VSync", &vsync))
                 app.GetWindow().SetVSync(vsync);
 
@@ -218,6 +241,7 @@ namespace Engine
             float targetFps = app.GetTargetFrameRate();
             if (ImGui::DragFloat("目标 FPS", &targetFps, 1.0f, 15.0f, 300.0f, "%.0f"))
                 app.SetTargetFrameRate(targetFps);
+            ImGui::EndDisabled();
         }
 
         // 粒子 AB 诊断开关（仅用于定位）
@@ -226,9 +250,9 @@ namespace Engine
         {
             auto ab = ParticleSystemGPU::GetABConfigSnapshot();
 
-            bool forceGL          = ab.ForceGL;
-            bool disableReadback  = ab.DisableCounterReadback;
-            bool changed          = false;
+            bool forceGL         = ab.ForceGL;
+            bool disableReadback = ab.DisableCounterReadback;
+            bool changed         = false;
 
             if (ab.ForceGLLockedByEnv)
             {

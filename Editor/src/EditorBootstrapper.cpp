@@ -60,6 +60,7 @@ namespace Engine
 
         // 初始化
         m_ViewportController->Initialize();
+        m_RenderSettingsPanel->SetViewport(*m_ViewportController);
         m_RenderController->Attach();
 
         // 面板配置

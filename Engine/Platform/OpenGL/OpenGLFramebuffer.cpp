@@ -40,6 +40,16 @@ namespace Engine
             uint32_t id, GLenum internalFormat, GLenum format, GLenum type, uint32_t width, uint32_t height, int index)
         {
             glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, format, type, nullptr);
+            // 仅在分配时核对驱动实际创建的纹理，避免每帧查询引发同步。
+            if (index == 0 && (internalFormat == GL_RGBA16F || internalFormat == GL_RGBA8))
+            {
+                GLint actualWidth = 0, actualHeight = 0;
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &actualWidth);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &actualHeight);
+                ENGINE_CORE_RELEASE_ASSERT(actualWidth == static_cast<GLint>(width) &&
+                                               actualHeight == static_cast<GLint>(height),
+                                           "OpenGL 颜色附件尺寸与请求不匹配");
+            }
 
             // Integer formats require GL_NEAREST — GL_LINEAR is invalid for integer textures
             GLenum filter = (type == GL_INT || type == GL_UNSIGNED_INT) ? GL_NEAREST : GL_LINEAR;

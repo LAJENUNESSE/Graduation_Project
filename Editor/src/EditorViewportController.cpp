@@ -59,6 +59,10 @@ namespace Engine
 
     void EditorViewportController::OnUpdate(Timestep ts, Scene& activeScene)
     {
+        // 自动模式跟随上一帧面板的物理像素，固定模式只缩放最终预览。
+        constexpr glm::vec2 sizes[] = {{0, 0}, {1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+        if (m_Resolution != Resolution::Auto)
+            m_TargetSize = sizes[static_cast<size_t>(m_Resolution)];
         FramebufferSpecification spec = m_Framebuffer->GetSpecification();
         if (m_TargetSize.x > 0.0f && m_TargetSize.y > 0.0f &&
             (spec.Width != static_cast<uint32_t>(m_TargetSize.x) ||
@@ -78,6 +82,8 @@ namespace Engine
             }
         }
 
+        const auto& hdr = m_HDRFramebuffer->GetSpecification();
+        PerformanceMonitor::Get().SetRenderSize(hdr.Width, hdr.Height);
         m_EditorCamera.OnUpdate(ts, m_Context.Hovered);
     }
 
@@ -144,9 +150,10 @@ namespace Engine
             ImDrawList* dl   = ImGui::GetWindowDrawList();
             ImFont*     font = ImGui::GetFont();
 
-            char fps_buf[32], ms_buf[32];
+            char fps_buf[48], ms_buf[32];
             snprintf(fps_buf, sizeof(fps_buf), "FPS: %.1f", pm.GetFPS());
-            snprintf(ms_buf, sizeof(ms_buf), "%.2f ms", pm.GetFrameTimeMs());
+            snprintf(ms_buf, sizeof(ms_buf), "%.2f ms  |  %ux%u", pm.GetFrameTimeMs(), pm.GetRenderWidth(),
+                     pm.GetRenderHeight());
 
             const float fontSize = ImGui::GetFontSize();
             const float lineGap  = 4.0f;

@@ -166,6 +166,7 @@ namespace Engine
         ImGui::Begin("性能监控", &m_ShowStatsPanel);
 
         const auto& dist = pm.GetDistribution();
+        ImGui::Text("渲染分辨率 %u x %u", pm.GetRenderWidth(), pm.GetRenderHeight());
         ImGui::Text("实际帧率 %.1f FPS   %.2f ms", pm.GetFPS(), pm.GetFrameTimeMs());
         ImGui::Text("最近 %d 帧   1%% Low %.1f FPS", static_cast<int>(dist.Count), dist.LowFPS);
         ImGui::Text("P95 %.2f ms   P99 %.2f ms", dist.P95, dist.P99);

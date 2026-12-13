@@ -49,6 +49,16 @@ namespace Engine
         const EditorViewportContext& GetContext() const { return m_Context; }
         glm::vec2                    GetRenderSize() const { return m_Context.RenderSize; }
         void                         ApplyMSAASamples(uint32_t samples);
+        enum class Resolution
+        {
+            Auto,
+            HD,
+            FullHD,
+            QHD,
+            UHD
+        };
+        void       SetResolution(Resolution preset) { m_Resolution = preset; }
+        Resolution GetResolution() const { return m_Resolution; }
 
         bool IsShowFpsOverlay() const { return m_ShowFpsOverlay; }
         void ToggleFpsOverlay() { m_ShowFpsOverlay = !m_ShowFpsOverlay; }
@@ -61,6 +71,7 @@ namespace Engine
         EditorCamera          m_EditorCamera;
         EditorViewportContext m_Context;
         glm::vec2             m_TargetSize     = {1280.0f, 720.0f};
+        Resolution            m_Resolution     = Resolution::Auto;
         bool                  m_ShowFpsOverlay = true;
         ResizeCallback        m_OnResize;
     };
