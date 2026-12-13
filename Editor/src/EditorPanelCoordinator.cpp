@@ -165,6 +165,12 @@ namespace Engine
 
         ImGui::Begin("性能监控", &m_ShowStatsPanel);
 
+        const auto& dist = pm.GetDistribution();
+        ImGui::Text("实际帧率 %.1f FPS   %.2f ms", pm.GetFPS(), pm.GetFrameTimeMs());
+        ImGui::Text("最近 %d 帧   1%% Low %.1f FPS", static_cast<int>(dist.Count), dist.LowFPS);
+        ImGui::Text("P95 %.2f ms   P99 %.2f ms", dist.P95, dist.P99);
+        ImGui::Separator();
+
         ImGui::Text("CPU 耗时:");
         ImGui::Text("  阴影Pass:  %.3f ms", pm.GetShadowPassCpuMs());
         ImGui::Text("  场景渲染:  %.3f ms", pm.GetSceneRenderCpuMs());
@@ -185,7 +191,12 @@ namespace Engine
         }
 
         ImGui::Separator();
-        ImGui::Text("GPU 耗时 (上一帧):");
+        ImGui::Text("GPU 耗时 (异步回读)");
+        const auto& gpu = pm.GetFrameGPUTimer();
+        if (gpu.HasValidResult())
+            ImGui::Text("  整帧含界面  %.3f ms", gpu.GetElapsedMs());
+        else
+            ImGui::TextDisabled("  整帧数据暂不可用");
         ImGui::Text("  阴影Pass:  %.3f ms", pm.GetShadowPassGpuMs());
         ImGui::Text("  场景渲染:  %.3f ms", pm.GetSceneRenderGpuMs());
         ImGui::Text("  粒子Compute: %.3f ms (GL)", pm.GetParticleComputeGpuMs());

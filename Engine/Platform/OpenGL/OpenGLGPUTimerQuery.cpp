@@ -19,7 +19,7 @@ namespace Engine
         }
     } // namespace
 
-    OpenGLGPUTimerQuery::OpenGLGPUTimerQuery()
+    OpenGLGPUTimerQuery::OpenGLGPUTimerQuery(bool wholeFrame) : m_WholeFrame(wholeFrame)
     {
         if (RendererAPI::GetAPI() != RendererAPI::API::OpenGL)
         {
@@ -41,7 +41,13 @@ namespace Engine
             return;
         }
 
-        glGenQueries(2, m_QueryIDs);
+        if (m_WholeFrame)
+        {
+            for (auto& pair : m_Stamps)
+                glGenQueries(2, pair);
+        }
+        else
+            glGenQueries(2, m_QueryIDs);
     }
 
     OpenGLGPUTimerQuery::~OpenGLGPUTimerQuery()
@@ -55,7 +61,13 @@ namespace Engine
         if (m_Disabled)
             return;
 
-        if (m_QueryIDs[0] != 0)
+        if (m_WholeFrame)
+        {
+            for (auto& pair : m_Stamps)
+                glDeleteQueries(2, pair);
+            m_Disabled = true;
+        }
+        else if (m_QueryIDs[0] != 0)
         {
             glDeleteQueries(2, m_QueryIDs);
             m_QueryIDs[0] = 0;
@@ -69,6 +81,29 @@ namespace Engine
 
         if (m_Disabled)
             return;
+
+        if (m_WholeFrame)
+        {
+            const auto& pair = m_Stamps[m_Slot];
+            if (m_Filled)
+            {
+                GLuint ready = GL_FALSE;
+                glGetQueryObjectuiv(pair[1], GL_QUERY_RESULT_AVAILABLE, &ready);
+                if (ready)
+                {
+                    GLuint64 start = 0, end = 0;
+                    glGetQueryObjectui64v(pair[0], GL_QUERY_RESULT, &start);
+                    glGetQueryObjectui64v(pair[1], GL_QUERY_RESULT, &end);
+                    if (end > start)
+                    {
+                        m_ElapsedMs      = static_cast<float>(end - start) * 1e-6f;
+                        m_HasValidResult = true;
+                    }
+                }
+            }
+            glQueryCounter(pair[0], GL_TIMESTAMP);
+            return;
+        }
 
         // Read previous frame's result (if available)
         if (m_FrameCount >= 2)
@@ -95,6 +130,14 @@ namespace Engine
         if (m_Disabled)
             return;
 
+        if (m_WholeFrame)
+        {
+            glQueryCounter(m_Stamps[m_Slot][1], GL_TIMESTAMP);
+            m_Slot = (m_Slot + 1) % FrameSlots;
+            if (m_Slot == 0)
+                m_Filled = true;
+            return;
+        }
         if (m_QueryActive)
         {
             glEndQuery(GL_TIME_ELAPSED);

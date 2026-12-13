@@ -73,6 +73,7 @@ add_executable(EngineTests
     src/TestCommandHistory.cpp
     src/TestFluidBenchmarkConfig.cpp
     src/TestFluidBenchmarkData.cpp
+    src/TestFrameDistribution.cpp
     src/TestCudaPoisonState.cpp
     src/TestCudaParticleTypes.cpp
     src/TestSPHCommon.cpp

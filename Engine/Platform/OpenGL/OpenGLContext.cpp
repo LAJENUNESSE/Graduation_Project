@@ -8,6 +8,7 @@
 
 #include "Core/Assert.h"
 #include "Core/Log.h"
+#include "Debug/PerformanceMonitor.h"
 
 namespace Engine
 {
@@ -27,6 +28,16 @@ namespace Engine
         ENGINE_CORE_INFO("  Vendor:   {0}", reinterpret_cast<const char*>(glGetString(GL_VENDOR)));
         ENGINE_CORE_INFO("  Renderer: {0}", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
         ENGINE_CORE_INFO("  Version:  {0}", reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    }
+
+    void OpenGLContext::BeginRenderFrame()
+    {
+        PerformanceMonitor::Get().GetFrameGPUTimer().Begin();
+    }
+
+    void OpenGLContext::EndRenderFrame()
+    {
+        PerformanceMonitor::Get().GetFrameGPUTimer().End();
     }
 
     void OpenGLContext::SwapBuffers()

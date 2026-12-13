@@ -13,7 +13,7 @@ namespace Engine
     class OpenGLGPUTimerQuery : public GPUTimerQuery
     {
     public:
-        OpenGLGPUTimerQuery();
+        explicit OpenGLGPUTimerQuery(bool wholeFrame = false);
         ~OpenGLGPUTimerQuery() override;
 
         void Destroy() override;
@@ -21,10 +21,16 @@ namespace Engine
         void End() override;
 
     private:
-        uint32_t m_QueryIDs[2]  = {0, 0};
-        int      m_CurrentIndex = 0;
-        bool     m_QueryActive  = false; // Is there an active query in End() waiting?
-        int      m_FrameCount   = 0;     // Track frames to know when results are available
+        // 整帧用时间戳对，可与原有的 GL_TIME_ELAPSED 分段查询共存。
+        static constexpr unsigned FrameSlots = 8;
+        bool                      m_WholeFrame;
+        GLuint                    m_Stamps[FrameSlots][2]{};
+        unsigned                  m_Slot         = 0;
+        bool                      m_Filled       = false;
+        uint32_t                  m_QueryIDs[2]  = {0, 0};
+        int                       m_CurrentIndex = 0;
+        bool                      m_QueryActive  = false; // Is there an active query in End() waiting?
+        int                       m_FrameCount   = 0;     // Track frames to know when results are available
     };
 
 } // namespace Engine

@@ -13,6 +13,8 @@ namespace Engine
         OpenGLContext(GLFWwindow* windowHandle);
 
         void Init() override;
+        void BeginRenderFrame() override;
+        void EndRenderFrame() override;
         void SwapBuffers() override;
 
     private:

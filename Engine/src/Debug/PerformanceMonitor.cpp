@@ -15,6 +15,7 @@ namespace Engine
     {
         // 按当前 RendererAPI 分派后端实现——首次 Get() 发生在渲染器 API 设定之后
         // （Init/CSV 由上层在窗口创建后触发），分派正确性由 Vulkan 下 GPU 计时非 0 验证
+        m_FrameGPU           = GPUTimerQuery::Create(true);
         m_ShadowPassGPU      = GPUTimerQuery::Create();
         m_SceneRenderGPU     = GPUTimerQuery::Create();
         m_ParticleComputeGPU = GPUTimerQuery::Create();
@@ -53,7 +54,7 @@ namespace Engine
                       << "ShadowPass_GPU_ms,SceneRender_GPU_ms,ParticleCompute_GPU_ms,FluidCompute_GPU_ms,"
                       << "DrawCalls,Vertices,Triangles,"
                       << "FrameDominantStage,RefreshHz,RefreshPeriod_ms,Swap_MissedVBlank,Swap_BurstId,Swap_BurstLen,"
-                      << "Swap_BurstActive\n";
+                      << "Swap_BurstActive,RenderWidth,RenderHeight,Frame_GPU_ms,Low1_FPS,P95_ms,P99_ms\n";
             ENGINE_CORE_INFO("Performance CSV: {}", filename.str());
         }
         else
@@ -65,6 +66,7 @@ namespace Engine
     void PerformanceMonitor::Shutdown()
     {
         // Release GPU queries while GL context is still alive
+        m_FrameGPU->Destroy();
         if (m_ShadowPassGPU)
             m_ShadowPassGPU->Destroy();
         if (m_SceneRenderGPU)
@@ -82,10 +84,19 @@ namespace Engine
         }
     }
 
-    void PerformanceMonitor::BeginFrame(float timestampSeconds)
+    void PerformanceMonitor::SetRenderSize(uint32_t width, uint32_t height)
+    {
+        if (width != m_RenderWidth || height != m_RenderHeight)
+        {
+            m_Distribution = {};
+            m_RenderWidth  = width;
+            m_RenderHeight = height;
+        }
+    }
+
+    void PerformanceMonitor::BeginFrame(double timestampSeconds)
     {
         m_TimestampSeconds = timestampSeconds;
-        m_FrameStartClock  = std::chrono::high_resolution_clock::now();
 
         // Reset render stats
         m_Stats.DrawCalls = 0;
@@ -99,12 +110,12 @@ namespace Engine
         m_SwapMissedVBlank = 0;
     }
 
-    void PerformanceMonitor::EndFrame()
+    void PerformanceMonitor::EndFrame(double nextTimestamp)
     {
-        // Compute frame time at END so it aligns with CPU sub-timers
-        auto now      = std::chrono::high_resolution_clock::now();
-        m_FrameTimeMs = std::chrono::duration<float, std::milli>(now - m_FrameStartClock).count();
+        // 同一时钟的帧起点差，包含交换、限帧和调度等待。
+        m_FrameTimeMs = static_cast<float>((nextTimestamp - m_TimestampSeconds) * 1000.0);
         m_FPS         = (m_FrameTimeMs > 0.0f) ? (1000.0f / m_FrameTimeMs) : 0.0f;
+        m_Distribution.Push(m_FrameTimeMs);
 
         // Update frame time history ring buffer
         m_FrameTimeHistory[m_FrameTimeHistoryOffset] = m_FrameTimeMs;
@@ -139,7 +150,7 @@ namespace Engine
         // Write CSV row
         if (m_CsvFile.is_open())
         {
-            m_CsvFile << m_FrameNumber << "," << std::fixed << std::setprecision(4) << m_TimestampSeconds << ","
+            m_CsvFile << m_FrameNumber << "," << std::fixed << std::setprecision(9) << m_TimestampSeconds << ","
                       << std::setprecision(3) << m_FrameTimeMs << "," << std::setprecision(1) << m_FPS << ","
                       << std::setprecision(3) << m_ShadowPassCpuMs << "," << std::setprecision(3) << m_SceneRenderCpuMs
                       << "," << std::setprecision(3) << m_ImGuiCpuMs << "," << std::setprecision(3) << m_PollEventsCpuMs
@@ -150,7 +161,11 @@ namespace Engine
                       << m_Stats.DrawCalls << "," << m_Stats.Vertices << "," << m_Stats.Triangles << ","
                       << GetFrameDominantStageLabel() << "," << std::setprecision(3) << m_RefreshHz << ","
                       << std::setprecision(3) << m_RefreshPeriodMs << "," << m_SwapMissedVBlank << "," << m_SwapBurstId
-                      << "," << m_SwapBurstLen << "," << (m_SwapBurstActive ? 1 : 0) << "\n";
+                      << "," << m_SwapBurstLen << "," << (m_SwapBurstActive ? 1 : 0) << "," << m_RenderWidth << ","
+                      << m_RenderHeight << "," << std::fixed << std::setprecision(4);
+            if (m_FrameGPU->HasValidResult())
+                m_CsvFile << m_FrameGPU->GetElapsedMs();
+            m_CsvFile << "," << m_Distribution.LowFPS << "," << m_Distribution.P95 << "," << m_Distribution.P99 << "\n";
 
             // Flush every 60 frames (~1 second at 60fps)
             m_FlushCounter++;

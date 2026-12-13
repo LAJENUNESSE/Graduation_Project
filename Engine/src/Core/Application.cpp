@@ -135,18 +135,18 @@ namespace Engine
 
     void Application::Run()
     {
+        double time = glfwGetTime();
         while (m_Running)
         {
-            double   time     = glfwGetTime();
             Timestep timestep = static_cast<float>(time - m_LastFrameTime);
             m_LastFrameTime   = time;
 
-            PerformanceMonitor::Get().BeginFrame(static_cast<float>(time));
+            PerformanceMonitor::Get().BeginFrame(time);
 
             // 主循环显式驱动帧边界：
             // - Vulkan path 下 BeginRenderFrame 调 BeginFrame(acquire swapchain + Begin cmd)，
             //   使 layer->OnUpdate 期间粒子/流体 dispatch 能录入主帧 cmd
-            // - OpenGL path 下 BeginRenderFrame/EndRenderFrame 默认 no-op，行为零变化
+            // - OpenGL 在此记录整帧 GPU 时间戳
             // - EndRenderFrame 录默认 pass（清屏/debug/ImGui pass）+ EndFrame(submit + present)
             // 详见 GraphicsContext.h 和 SPEC §3 D-16
             GraphicsContext* gfx = m_Window->GetGraphicsContext();
@@ -174,8 +174,6 @@ namespace Engine
 
             m_Window->OnUpdate();
 
-            PerformanceMonitor::Get().EndFrame();
-
             // 混合睡眠策略：先粗粒度 sleep 让出 CPU，最后 2ms 用 _mm_pause 自旋等待以提高精度
             if (m_FrameRateLimitEnabled && !m_Window->IsVSync() && m_TargetFrameRate > 0.0f)
             {
@@ -193,6 +191,8 @@ namespace Engine
 #endif
                 }
             }
+            time = glfwGetTime();
+            PerformanceMonitor::Get().EndFrame(time);
         }
     }
 

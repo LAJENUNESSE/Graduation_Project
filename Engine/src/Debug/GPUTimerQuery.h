@@ -41,7 +41,7 @@ namespace Engine
         GPUTimerQuery& operator=(const GPUTimerQuery&) = delete;
 
         // 工厂：按当前 RendererAPI 分派后端实现（单例 PerformanceMonitor 构造时创建）
-        static Ref<GPUTimerQuery> Create();
+        static Ref<GPUTimerQuery> Create(bool wholeFrame = false);
 
     protected:
         GPUTimerQuery() = default;

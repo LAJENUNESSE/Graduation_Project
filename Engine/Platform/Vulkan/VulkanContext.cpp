@@ -7,6 +7,7 @@
 #include "Platform/Vulkan/VulkanSynchronization.h"
 
 #include "Core/Assert.h"
+#include "Debug/PerformanceMonitor.h"
 #include "Core/Log.h"
 #include "Platform/Vulkan/DebugTriangleFragSpv.h"
 #include "Platform/Vulkan/DebugTriangleVertSpv.h"
@@ -298,6 +299,7 @@ namespace Engine
     void VulkanContext::BeginRenderFrame()
     {
         BeginFrame(); // 内部 m_FrameInProgress 跟踪 swapchain recreate 情况
+        PerformanceMonitor::Get().GetFrameGPUTimer().Begin();
     }
 
     void VulkanContext::EndRenderFrame()
@@ -309,6 +311,7 @@ namespace Engine
         const uint32_t  imageIndex = m_PendingImageIndex;
 
         RecordDefaultFramePasses(cmd, imageIndex);
+        PerformanceMonitor::Get().GetFrameGPUTimer().End();
         EndFrame();
     }
 

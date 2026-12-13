@@ -2,8 +2,8 @@
 
 #include "Core/Base.h"
 #include "Debug/GPUTimerQuery.h"
+#include "Debug/FrameDistribution.h"
 
-#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <string>
@@ -30,8 +30,13 @@ namespace Engine
         void Init();
         void Shutdown();
 
-        void BeginFrame(float timestampSeconds);
-        void EndFrame();
+        void                     BeginFrame(double timestampSeconds);
+        void                     EndFrame(double nextTimestamp);
+        void                     SetRenderSize(uint32_t width, uint32_t height);
+        uint32_t                 GetRenderWidth() const { return m_RenderWidth; }
+        uint32_t                 GetRenderHeight() const { return m_RenderHeight; }
+        const FrameDistribution& GetDistribution() const { return m_Distribution; }
+        GPUTimerQuery&           GetFrameGPUTimer() { return *m_FrameGPU; }
 
         // CPU timing setters (called by PROFILE_SCOPE users)
         void SetShadowPassCPU(float ms) { m_ShadowPassCpuMs = ms; }
@@ -139,9 +144,12 @@ namespace Engine
         int           m_FlushCounter = 0;
 
         // Frame data
-        float m_TimestampSeconds = 0.0f;
-        float m_FrameTimeMs      = 0.0f;
-        float m_FPS              = 0.0f;
+        double             m_TimestampSeconds = 0.0;
+        uint32_t           m_RenderWidth = 0, m_RenderHeight = 0;
+        FrameDistribution  m_Distribution;
+        Ref<GPUTimerQuery> m_FrameGPU;
+        float              m_FrameTimeMs = 0.0f;
+        float              m_FPS         = 0.0f;
 
         // CPU timings
         float m_ShadowPassCpuMs  = 0.0f;
@@ -192,9 +200,6 @@ namespace Engine
         // Frame time history ring buffer
         float m_FrameTimeHistory[FrameHistorySize] = {};
         int   m_FrameTimeHistoryOffset             = 0;
-
-        // High-resolution clock for accurate frame timing
-        std::chrono::high_resolution_clock::time_point m_FrameStartClock;
     };
 
 } // namespace Engine
