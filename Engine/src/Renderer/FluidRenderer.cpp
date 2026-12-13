@@ -348,6 +348,8 @@ namespace Engine
 
         RenderCommand::SetDepthTest(false);
         RenderCommand::SetDepthMask(false);
+        // 平滑阶段关闭了混合。厚度需要累加同一像素上所有粒子的贡献。
+        RenderCommand::SetBlend(true);
         RenderCommand::SetBlendFunc(BlendFactor::One, BlendFactor::One);
 
         particleBuffer->Bind(0);
@@ -360,7 +362,8 @@ namespace Engine
         emptyVAO->Bind();
         RenderCommand::DrawArraysInstanced(6, particleCount);
 
-        // Restore blend and depth state
+        // 合成阶段直接写最终颜色，禁止继续累加。
+        RenderCommand::SetBlend(false);
         RenderCommand::SetBlendFunc(BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha);
         RenderCommand::SetDepthMask(true);
 
@@ -418,6 +421,7 @@ namespace Engine
         RenderCommand::SetDrawBuffers(2, drawBuffers);
 
         // Restore all GL state
+        RenderCommand::SetBlend(prevBlend);
         RenderCommand::SetDepthTest(true);
         RenderCommand::SetClearColor(savedClearColor);
     }
@@ -649,6 +653,7 @@ namespace Engine
 
         RenderCommand::SetDepthTest(false);
         RenderCommand::SetDepthMask(false);
+        RenderCommand::SetBlend(true);
         RenderCommand::SetBlendFunc(BlendFactor::One, BlendFactor::One); // → pipeline additive blend
 
         particleBuffer->Bind(0);
@@ -661,6 +666,7 @@ namespace Engine
         emptyVAO->Bind();
         RenderCommand::DrawArraysInstanced(6, particleCount);
 
+        RenderCommand::SetBlend(false);
         RenderCommand::SetBlendFunc(BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha);
         RenderCommand::SetDepthMask(true);
 
@@ -714,6 +720,7 @@ namespace Engine
             static const uint32_t drawBuffers[2] = {0, 1};
             RenderCommand::SetDrawBuffers(2, drawBuffers);
         }
+        RenderCommand::SetBlend(prevBlend);
         RenderCommand::SetDepthTest(true);
         RenderCommand::SetClearColor(savedClearColor);
     }
