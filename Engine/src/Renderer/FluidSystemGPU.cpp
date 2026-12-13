@@ -490,13 +490,15 @@ namespace Engine
 
     void FluidSystemGPU::Emit(const glm::vec3& emitterPos, const FluidEmitterComponent& emitter)
     {
-        if (!m_Initialized)
+        if (!m_Initialized || !m_BackendReady)
             return;
 
+        const auto box = FitFluidEmissionBox(emitterPos, emitter.EmitExtents, emitter.UseBoundary, emitter.BoundaryMin,
+                                             emitter.BoundaryMax);
 #ifdef ENGINE_ENABLE_VULKAN
         if (RendererAPI::GetAPI() == RendererAPI::API::Vulkan)
         {
-            EmitVulkan(emitterPos, emitter);
+            EmitVulkan(box, emitter.InitialVelocity);
             return;
         }
 #endif
@@ -504,8 +506,8 @@ namespace Engine
         m_ParticleBuffer->Bind(0);
 
         m_EmitShader->Bind();
-        m_EmitShader->SetFloat3("u_EmitterPos", emitterPos);
-        m_EmitShader->SetFloat3("u_EmitExtents", emitter.EmitExtents);
+        m_EmitShader->SetFloat3("u_EmitterPos", box.Center);
+        m_EmitShader->SetFloat3("u_EmitExtents", box.HalfExtents);
         m_EmitShader->SetFloat3("u_InitialVelocity", emitter.InitialVelocity);
         m_EmitShader->SetInt("u_ParticleCount", static_cast<int>(m_ParticleCount));
         m_EmitShader->SetFloat("u_Time", m_TotalTime);
@@ -1351,7 +1353,7 @@ namespace Engine
     // 一次性发射（Vulkan 原生 dispatch）：fluid_emit.glsl = binding 0(粒子池 SSBO)
     // + binding 5(EmitParams std140 UBO) + push constant(ParticleCount/Time)，local_size_x=64。
     // 必须在 render pass 外录制（UpdateFluidSystems 的调用位置保证）。
-    void FluidSystemGPU::EmitVulkan(const glm::vec3& emitterPos, const FluidEmitterComponent& emitter)
+    void FluidSystemGPU::EmitVulkan(const FluidEmissionBox& box, const glm::vec3& initialVelocity)
     {
         auto* ctx = VulkanContext::Get();
         if (!ctx)
@@ -1377,9 +1379,9 @@ namespace Engine
         }
 
         FluidEmitParamsUBO ubo{};
-        ubo.EmitterPosV      = glm::vec4(emitterPos, 0.0f);
-        ubo.EmitExtentsV     = glm::vec4(emitter.EmitExtents, 0.0f);
-        ubo.InitialVelocityV = glm::vec4(emitter.InitialVelocity, 0.0f);
+        ubo.EmitterPosV      = glm::vec4(box.Center, 0.0f);
+        ubo.EmitExtentsV     = glm::vec4(box.HalfExtents, 0.0f);
+        ubo.InitialVelocityV = glm::vec4(initialVelocity, 0.0f);
         m_EmitParamsUBO->SetData(&ubo, sizeof(ubo));
 
         auto vkEmitUBO = std::dynamic_pointer_cast<VulkanUniformBuffer>(m_EmitParamsUBO);

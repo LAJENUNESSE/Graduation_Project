@@ -187,7 +187,7 @@ namespace Engine
                           const glm::vec3&             emitterPos,
                           const FluidEmitterComponent& emitter,
                           entt::registry*              registry);
-        void EmitVulkan(const glm::vec3& emitterPos, const FluidEmitterComponent& emitter);
+        void EmitVulkan(const FluidEmissionBox& box, const glm::vec3& initialVelocity);
         bool InitVulkanComputeResources();
         bool InitSPHVulkanPipelines();
         void DestroyVulkanComputeResources();

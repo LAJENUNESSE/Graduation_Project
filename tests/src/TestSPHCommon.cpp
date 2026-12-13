@@ -11,6 +11,27 @@
 
 using namespace Engine;
 
+TEST(FluidEmissionBox, OversizedEmitterUsesAsymmetricLocalBounds)
+{
+    const glm::vec3 origin(-1.34f, 1.43f, -1.51f);
+    const glm::vec3 lower(-1.0f, -1.3f, -0.8f);
+    const glm::vec3 upper(3.6f, 3.7f, 3.8f);
+    const auto      box = FitFluidEmissionBox(origin, glm::vec3(5), true, lower, upper);
+    EXPECT_LT(glm::length(box.Center - box.HalfExtents - (origin + lower)), 1e-5f);
+    EXPECT_LT(glm::length(box.Center + box.HalfExtents - (origin + upper)), 1e-5f);
+}
+
+TEST(FluidEmissionBox, ShiftOnlyOverlappingAxisAndPreserveUnboundedEmitter)
+{
+    const glm::vec3 origin(4, 5, 6), extent(1, 1, 1), lower(-2, -0.5f, -2), upper(2, 3, 2);
+    const auto      bounded = FitFluidEmissionBox(origin, extent, true, lower, upper);
+    EXPECT_EQ(bounded.Center, glm::vec3(4, 5.5f, 6));
+    EXPECT_EQ(bounded.HalfExtents, extent);
+    const auto free = FitFluidEmissionBox(origin, extent, false, lower, upper);
+    EXPECT_EQ(free.Center, origin);
+    EXPECT_EQ(free.HalfExtents, extent);
+}
+
 // ============================================================================
 // CollectRigidBodies 测试
 // ============================================================================

@@ -10,6 +10,28 @@
 
 namespace Engine
 {
+    struct FluidEmissionBox
+    {
+        glm::vec3 Center;
+        glm::vec3 HalfExtents;
+    };
+
+    // 先把发射盒放入局部边界，再在盒内采样。逐粒子钳位会把盒外粒子堆在同一个面上。
+    inline FluidEmissionBox FitFluidEmissionBox(const glm::vec3& origin,
+                                                const glm::vec3& halfExtents,
+                                                bool             bounded,
+                                                const glm::vec3& lower,
+                                                const glm::vec3& upper)
+    {
+        if (!bounded || glm::any(glm::lessThanEqual(upper, lower)))
+            return {origin, halfExtents};
+
+        const glm::vec3 halfSize = (upper - lower) * 0.5f;
+        const glm::vec3 extent   = glm::min(glm::abs(halfExtents), halfSize);
+        const glm::vec3 room     = halfSize - extent;
+        const glm::vec3 center   = lower + halfSize;
+        return {origin + glm::clamp(glm::vec3(0.0f), center - room, center + room), extent};
+    }
 
     // SPH shader 集合：粒子系统和流体系统共享的 7 个 shader
     struct SPHShaderSet
