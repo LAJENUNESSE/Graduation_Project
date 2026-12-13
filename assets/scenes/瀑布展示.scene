@@ -78,7 +78,7 @@ Entities:
     FluidEmitterComponent:
       CurrentPreset: 0
       ParticleCount: 20000
-      ParticleRadius: 0.055
+      ParticleRadius: 0.07
       EmitExtents: [0.4, 0.05, 0.05]
       InitialVelocity: [0, -1.5, -0.85]
       EmitRate: 10500
@@ -106,13 +106,13 @@ Entities:
       BoundaryMax: [2.4, 0.65, 1.15]
       FluidColor: [0.12, 0.52, 0.98]
       AbsorptionColor: [0.06, 0.09, 0.16]
-      AbsorptionScale: 12
-      FresnelPower: 4.8
-      RefractionStrength: 0.025
-      Reflectivity: 0.16
+      AbsorptionScale: 11
+      FresnelPower: 2.8
+      RefractionStrength: 0.028
+      Reflectivity: 0.07
       SmoothIterations: 4
-      SmoothFilterRadius: 6
-      SmoothDepthFalloff: 50
+      SmoothFilterRadius: 8
+      SmoothDepthFalloff: 1.1
       RenderScale: 1
   - Entity: 7182934605271839456
     TagComponent:
