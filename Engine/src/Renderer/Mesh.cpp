@@ -14,6 +14,7 @@
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 
@@ -263,69 +264,105 @@ namespace Engine
 
         std::vector<SubMesh> subMeshes;
 
-        for (unsigned int m = 0; m < scene->mNumMeshes; m++)
+        // 只合并同一模型中材质相同的静态三角网格，保留原始顶点属性。
+        std::vector<const aiMesh*> meshes(scene->mMeshes, scene->mMeshes + scene->mNumMeshes);
+        const bool                 batchStatic =
+            !scene->HasAnimations() &&
+            std::all_of(meshes.begin(), meshes.end(),
+                        [](const aiMesh* mesh)
+                        {
+                            return !mesh->HasBones() && mesh->mNumAnimMeshes == 0 &&
+                                   (mesh->mPrimitiveTypes & ~static_cast<unsigned>(aiPrimitiveType_NGONEncodingFlag)) ==
+                                       aiPrimitiveType_TRIANGLE;
+                        });
+        if (batchStatic)
+            std::stable_sort(meshes.begin(), meshes.end(),
+                             [](const aiMesh* a, const aiMesh* b) { return a->mMaterialIndex < b->mMaterialIndex; });
+
+        // 分批上传，避免为整座场景同时保留一份完整的交错顶点副本。
+        constexpr size_t maxBatchVertices = 1u << 20;
+        constexpr size_t maxBatchFaces    = 1u << 21;
+        for (size_t begin = 0; begin < meshes.size();)
         {
-            aiMesh* aiM = scene->mMeshes[m];
+            const auto materialIndex = meshes[begin]->mMaterialIndex;
+            size_t     end           = begin + 1;
+            size_t     vertexCount   = meshes[begin]->mNumVertices;
+            size_t     faceCount     = meshes[begin]->mNumFaces;
+            while (batchStatic && end < meshes.size() && meshes[end]->mMaterialIndex == materialIndex &&
+                   vertexCount + meshes[end]->mNumVertices <= maxBatchVertices &&
+                   faceCount + meshes[end]->mNumFaces <= maxBatchFaces)
+            {
+                vertexCount += meshes[end]->mNumVertices;
+                faceCount += meshes[end]->mNumFaces;
+                ++end;
+            }
 
             std::vector<float>    vertices;
             std::vector<uint32_t> indices;
 
-            vertices.reserve(aiM->mNumVertices * 11);
-
-            for (unsigned int v = 0; v < aiM->mNumVertices; v++)
+            vertices.reserve(vertexCount * 11);
+            indices.reserve(faceCount * 3);
+            uint32_t baseVertex = 0;
+            for (; begin < end; ++begin)
             {
-                // Position
-                vertices.push_back(aiM->mVertices[v].x);
-                vertices.push_back(aiM->mVertices[v].y);
-                vertices.push_back(aiM->mVertices[v].z);
+                const aiMesh* aiM = meshes[begin];
 
-                // Normal
-                if (aiM->HasNormals())
+                for (unsigned int v = 0; v < aiM->mNumVertices; v++)
                 {
-                    vertices.push_back(aiM->mNormals[v].x);
-                    vertices.push_back(aiM->mNormals[v].y);
-                    vertices.push_back(aiM->mNormals[v].z);
-                }
-                else
-                {
-                    vertices.push_back(0.0f);
-                    vertices.push_back(1.0f);
-                    vertices.push_back(0.0f);
+                    // Position
+                    vertices.push_back(aiM->mVertices[v].x);
+                    vertices.push_back(aiM->mVertices[v].y);
+                    vertices.push_back(aiM->mVertices[v].z);
+
+                    // Normal
+                    if (aiM->HasNormals())
+                    {
+                        vertices.push_back(aiM->mNormals[v].x);
+                        vertices.push_back(aiM->mNormals[v].y);
+                        vertices.push_back(aiM->mNormals[v].z);
+                    }
+                    else
+                    {
+                        vertices.push_back(0.0f);
+                        vertices.push_back(1.0f);
+                        vertices.push_back(0.0f);
+                    }
+
+                    // TexCoords (first UV channel)
+                    if (aiM->mTextureCoords[0])
+                    {
+                        vertices.push_back(aiM->mTextureCoords[0][v].x);
+                        vertices.push_back(aiM->mTextureCoords[0][v].y);
+                    }
+                    else
+                    {
+                        vertices.push_back(0.0f);
+                        vertices.push_back(0.0f);
+                    }
+
+                    // Tangent
+                    if (aiM->HasTangentsAndBitangents())
+                    {
+                        vertices.push_back(aiM->mTangents[v].x);
+                        vertices.push_back(aiM->mTangents[v].y);
+                        vertices.push_back(aiM->mTangents[v].z);
+                    }
+                    else
+                    {
+                        vertices.push_back(1.0f);
+                        vertices.push_back(0.0f);
+                        vertices.push_back(0.0f);
+                    }
                 }
 
-                // TexCoords (first UV channel)
-                if (aiM->mTextureCoords[0])
+                // Indices
+                for (unsigned int f = 0; f < aiM->mNumFaces; f++)
                 {
-                    vertices.push_back(aiM->mTextureCoords[0][v].x);
-                    vertices.push_back(aiM->mTextureCoords[0][v].y);
+                    const aiFace& face = aiM->mFaces[f];
+                    for (unsigned int i = 0; i < face.mNumIndices; i++)
+                        indices.push_back(baseVertex + face.mIndices[i]);
                 }
-                else
-                {
-                    vertices.push_back(0.0f);
-                    vertices.push_back(0.0f);
-                }
-
-                // Tangent
-                if (aiM->HasTangentsAndBitangents())
-                {
-                    vertices.push_back(aiM->mTangents[v].x);
-                    vertices.push_back(aiM->mTangents[v].y);
-                    vertices.push_back(aiM->mTangents[v].z);
-                }
-                else
-                {
-                    vertices.push_back(1.0f);
-                    vertices.push_back(0.0f);
-                    vertices.push_back(0.0f);
-                }
-            }
-
-            // Indices
-            for (unsigned int f = 0; f < aiM->mNumFaces; f++)
-            {
-                aiFace& face = aiM->mFaces[f];
-                for (unsigned int i = 0; i < face.mNumIndices; i++)
-                    indices.push_back(face.mIndices[i]);
+                baseVertex += aiM->mNumVertices;
             }
 
             if (indices.empty())
@@ -350,9 +387,9 @@ namespace Engine
                 sub.VAO = vertexArray;
 
                 // Extract diffuse texture from material
-                if (aiM->mMaterialIndex < scene->mNumMaterials)
+                if (materialIndex < scene->mNumMaterials)
                 {
-                    aiMaterial* mat = scene->mMaterials[aiM->mMaterialIndex];
+                    aiMaterial* mat = scene->mMaterials[materialIndex];
                     if (mat->GetTextureCount(aiTextureType_DIFFUSE) > 0)
                     {
                         aiString texPath;
