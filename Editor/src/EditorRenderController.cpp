@@ -6,6 +6,7 @@
 #include "EditorViewportController.h"
 #include "Physics/PhysicsDebugDraw.h"
 #include "Renderer/PostProcessing.h"
+#include "Renderer/RendererAPI.h"
 #include "Renderer/SceneRenderInput.h"
 #include "Renderer/SceneRenderer.h"
 #include "Scene/Components.h"
@@ -121,7 +122,17 @@ namespace Engine
             m_SceneRenderer.BeginScene(m_ViewportController.GetCamera(), input);
             m_SceneRenderer.RenderPipeline(m_ViewportController.GetFramebuffer());
             if (sceneState == SceneState::Edit)
-                m_SceneRenderer.RenderEditorPicking(m_ViewportController.GetPickingFramebuffer());
+            {
+                // 单采样 HDR 已包含实体 ID。粒子、流体和调试覆盖层可能改写该附件。
+                const auto& hdr      = m_ViewportController.GetHDRFramebuffer();
+                const bool  reuseIDs = RendererAPI::GetAPI() == RendererAPI::API::OpenGL && !hdr->IsMSAAEnabled() &&
+                                      !m_ShowPhysicsColliders && !m_ShowMeshSDFBounds &&
+                                      input.Registry->view<ParticleEmitterComponent>().empty() &&
+                                      input.Registry->view<FluidEmitterComponent>().empty();
+                m_ViewportController.SetPickFromHDR(reuseIDs);
+                if (!reuseIDs)
+                    m_SceneRenderer.RenderEditorPicking(m_ViewportController.GetPickingFramebuffer());
+            }
             m_SceneRenderer.EndScene();
         }
         PerformanceMonitor::Get().SetSceneRenderCPU(sceneRenderCpuMs);
